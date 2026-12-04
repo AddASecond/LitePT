@@ -13,7 +13,10 @@ import numpy as np
 OCC = Path(__file__).resolve().parent
 ROOT = OCC.parents[1]
 
-RAW_ROOTS = tuple(Path(f"/data/rawdata{s}") for s in ("", "-1", "-2", "-3", "-4"))
+# OCC_RAW_ROOTS (os.pathsep-separated) prepends extra md5-addressed rawdata trees,
+# e.g. a local sync of S3 rawdata; the shared /data/rawdata* roots stay searched.
+RAW_ROOTS = tuple(Path(p) for p in os.environ.get("OCC_RAW_ROOTS", "").split(os.pathsep) if p) + tuple(
+    Path(f"/data/rawdata{s}") for s in ("", "-1", "-2", "-3", "-4"))
 DEFAULT_ASSET_ROOT = Path("/data/rawdata-4/occupancy")
 DEFAULT_URI = os.environ.get(
     "ROBOTRUCK_MONGO_URI",

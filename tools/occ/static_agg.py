@@ -13,6 +13,19 @@ from pose_trajectory import load_geometry
 WAYMO_DYNAMIC_IDS = frozenset({0, 1, 2, 3, 4, 5, 6, 11, 12})
 WAYMO_STATIC_IDS = frozenset(range(22)) - WAYMO_DYNAMIC_IDS
 WAYMO_GROUND_IDS = frozenset({17, 18, 19, 20, 21})
+# Deskewed merged clouds, in preference order. The MOS variant (rt-od-autolabel
+# boxes are fitted on it) is used only where the plain deskew cloud is absent.
+DESKEWED_LIDAR_SENSORS = ("lidar_merge_deskew", "lidar_merge_deskew_mos")
+
+
+def deskewed_lidar(meta: dict) -> tuple[str | None, dict]:
+    """(sensor name, sensor doc) of the frame's deskewed merged cloud, or (None, {})."""
+    sensors = (meta.get('dependency') or {}).get('sensors') or {}
+    for name in DESKEWED_LIDAR_SENSORS:
+        doc = sensors.get(name) or {}
+        if doc.get('md5'):
+            return name, doc
+    return None, {}
 
 
 def load_pose_samples(clip_dir: Path) -> list[tuple[int, dict]]:
@@ -68,7 +81,7 @@ def interpolate_pose_matrix(samples: list[tuple[int, dict]], timestamp_ns: int) 
 
 
 def lidar_reference_timestamp(meta: dict, fallback=None) -> int:
-    sensor = ((meta.get('dependency') or {}).get('sensors') or {}).get('lidar_merge_deskew') or {}
+    sensor = deskewed_lidar(meta)[1]
     return int(sensor.get('timestamp') or meta.get('timestamp') or fallback)
 
 
@@ -278,7 +291,7 @@ def load_or_build_static_aggregate(
             raise FileNotFoundError(frame / 'lidar_merge.bin')
         meta = json.loads(meta_path.read_text())
         fingerprint_metas[ts] = meta
-        deskew = (((meta.get("dependency") or {}).get("sensors") or {}).get("lidar_merge_deskew") or {})
+        deskew = deskewed_lidar(meta)[1]
         fingerprint_rows.append({
             "timestamp": ts,
             "lidar_reference_timestamp_ns": lidar_reference_timestamp(meta, ts),
@@ -325,9 +338,9 @@ def load_or_build_static_aggregate(
             if not meta_path.is_file():
                 raise FileNotFoundError(meta_path)
             meta = json.loads(meta_path.read_text())
-        deskew = (((meta.get("dependency") or {}).get("sensors") or {}).get("lidar_merge_deskew") or {})
+        deskew = deskewed_lidar(meta)[1]
         if require_deskew and not deskew.get("md5"):
-            raise ValueError(f"{ts}: lidar_merge_deskew metadata is missing")
+            raise ValueError(f"{ts}: deskewed lidar metadata ({'/'.join(DESKEWED_LIDAR_SENSORS)}) is missing")
         T_map_v = interpolate_pose_matrix(pose_samples, lidar_reference_timestamp(meta, ts))
 
         pts = load_lidar_bin(lidar_path, num_cols=lidar_cols)

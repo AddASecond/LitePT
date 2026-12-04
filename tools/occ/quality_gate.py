@@ -17,9 +17,8 @@ def _load(clip_dir: Path, timestamp: str) -> tuple[np.ndarray, dict]:
     frame = clip_dir / "frames" / timestamp
     meta = json.loads((frame / "frame.json").read_text())
     points = np.fromfile(frame / "lidar_merge.bin", np.float32).reshape(-1, 7)
-    deskew = (((meta.get("dependency") or {}).get("sensors") or {}).get("lidar_merge_deskew") or {})
-    if not deskew.get("md5"):
-        raise ValueError(f"{timestamp}: lidar_merge_deskew metadata is missing")
+    if sag.deskewed_lidar(meta)[0] is None:
+        raise ValueError(f"{timestamp}: deskewed lidar metadata ({'/'.join(sag.DESKEWED_LIDAR_SENSORS)}) is missing")
     return points, meta
 
 def _lowest_cells(points: np.ndarray, lidar_id: int) -> dict[tuple[int, int], float]:

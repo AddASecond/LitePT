@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Prod: materialize Mongo raw → export_scene → store (one clip). CUDA only when exporting."""
+"""Prod: materialize Mongo raw → export_scene → store (one clip). CUDA only for LitePT semantics.
+
+--semantics none skips the model: box labels, no CUDA (see nosem.py)."""
 from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 from paths import ROOT, DEFAULT_URI, RAW_ROOTS, ensure_import_path
@@ -166,18 +169,24 @@ def run(
     max_frames: int = 0,
     force_infer: bool = False,
     write: bool = False,
+    semantics: str = "litept",
+    timings_dir: str = "",
 ) -> int:
     raw_clip_collection = raw_clip_collection or STORE.infer_collection(
         raw_frame_collection, "frames", "clips"
     )
-    scene_name = scene_name or f"mongo_{raw_frame_collection}_{clip_id}"
+    scene_name = scene_name or (f"mongo_{raw_frame_collection}_{clip_id}"
+                                + ("_nosem" if semantics == "none" else ""))
     cache = (ROOT / cache_root / scene_name).resolve()
     scene = (ROOT / scene_root / scene_name).resolve()
     client = MongoClient(mongo_uri, serverSelectionTimeoutMS=10000)
     client.admin.command("ping")
     db = client[database]
     if force_infer or not (scene / "index.json").is_file():
+        started = time.monotonic()
         materialize_raw_cache(db, raw_frame_collection, raw_clip_collection, clip_id, cache)
+        print(f"[pipeline_timing] materialize_seconds={time.monotonic() - started:.3f}", flush=True)
+        started = time.monotonic()
         rc = _export_scene([
             "--clip", scene_name,
             "--backup-root", cache_root,
@@ -186,7 +195,10 @@ def run(
             "--max-frames", str(max_frames),
             "--export-points",
             "--aggregate-static",
+            "--semantics", semantics,
+            *(["--timings-dir", timings_dir] if timings_dir else []),
         ])
+        print(f"[pipeline_timing] export_seconds={time.monotonic() - started:.3f}", flush=True)
         if rc:
             return rc
     else:
@@ -227,6 +239,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--force-infer", action="store_true")
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--semantics", choices=("litept", "none"), default="litept",
+                    help="none: no segmentation model; box labels only (nosem.py)")
+    ap.add_argument("--timings-dir", default="", help="Optional export stage timing sidecar directory")
     args = ap.parse_args(argv)
     return run(
         raw_frame_collection=args.raw_frame_collection,
@@ -247,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
         max_frames=args.max_frames,
         force_infer=args.force_infer,
         write=args.write,
+        semantics=args.semantics,
+        timings_dir=args.timings_dir,
     )
 
 if __name__ == "__main__":

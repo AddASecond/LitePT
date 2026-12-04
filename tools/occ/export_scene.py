@@ -25,6 +25,7 @@ import artifact_io
 import occupancy as occmod
 import quality_gate as qgate
 import static_agg as sag
+import nosem
 import rt7
 import visualize as vis
 
@@ -139,6 +140,7 @@ def export_frame(
     camera_executor: ThreadPoolExecutor | None = None,
     reuse_scene: Path | None = None,
     shared_static: bool = False,
+    semantics: str = "litept",
 ) -> dict:
     if max_export_points != 0:
         raise ValueError('Point-cloud downsampling is disabled; point cap must be zero')
@@ -296,7 +298,7 @@ def export_frame(
         n_frame_sensor = int(frame_sensor_xyz.shape[0])
         frame_sensor_points_assets = {
             "n": n_frame_sensor,
-            "source": (geometry or {}).get('point_processing', 'lidar_merge_deskew'),
+            "source": (geometry or {}).get('point_processing') or sag.deskewed_lidar(meta)[0] or 'lidar_merge_deskew',
             "filtering": "none",
             "xyz": asset_ref(
                 f"{prefix}/frame_sensor_points_xyz.f32.bin",
@@ -402,7 +404,7 @@ def export_frame(
             "occupancy": {
                 "n": n_occ,
                 "label_encoding": rt7.NAME,
-                "taxonomy": rt7.taxonomy(),
+                "taxonomy": nosem.occupancy_taxonomy() if semantics == nosem.MODE else rt7.taxonomy(),
                 "ijk": asset_ref(f"{prefix}/occ_ijk.i32.bin", "int32", [n_occ, 3]),
                 "labels": asset_ref(f"{prefix}/occ_labels.u8.bin", "uint8", [n_occ]),
                 "centers": asset_ref(
@@ -419,6 +421,7 @@ def export_frame(
         "pose_reference": "lidar_timestamp",
         "geometry": geometry or {},
         "taxonomy_ref": "index.json#taxonomy",
+        "semantics": nosem.describe() if semantics == nosem.MODE else {"mode": "litept"},
         # ---- legacy fields (viewer / tools backward compatible) ----
         "voxel": float(grid.voxel),
         "x_range": list(x_range),
@@ -437,7 +440,8 @@ def export_frame(
         "points": points_info,
         "cameras": cameras_meta,
         "class_names": list(vis.WAYMO_NAMES),
-        "class_colors_rgb": (vis.WAYMO_COLORS * 255.0).astype(np.uint8).tolist(),
+        "class_colors_rgb": (nosem.fine_colors(len(vis.WAYMO_NAMES)) if semantics == nosem.MODE
+                             else (vis.WAYMO_COLORS * 255.0).astype(np.uint8).tolist()),
         "vehicle_frame": "+y forward, +x lateral, +z up",
     }
     (out_frame / "meta.json").write_text(json.dumps(frame_meta, indent=2))
@@ -465,6 +469,8 @@ def main(argv: list[str] | None = None) -> int:
         "--weight",
         default="checkpoints/waymo-semseg-litept-small-v1m1/model/model_best.pth",
     )
+    ap.add_argument("--semantics", choices=("litept", nosem.MODE), default="litept",
+                    help="none: no model; points in oracle/lidar_od boxes are dynamic, all else static")
     ap.add_argument("--grid-size", type=float, default=0.05)
     ap.add_argument("--stride", type=int, default=2)
     ap.add_argument("--max-frames", type=int, default=3)
@@ -511,6 +517,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error('--frame-workers must be positive')
     if args.shared_static and (not args.aggregate_static or not args.export_points):
         ap.error('--shared-static requires static aggregation and exported points')
+    if args.semantics == nosem.MODE and (args.reuse_pred or args.require_cached_preds or args.reuse_scene):
+        ap.error('--semantics none writes its own box labels; drop --reuse-pred/--require-cached-preds/--reuse-scene')
     if args.require_cached_preds and not args.reuse_pred:
         ap.error('--require-cached-preds requires --reuse-pred')
     if args.reuse_scene and (not args.require_cached_preds or args.stride != 1 or args.max_frames != 0 or args.skip_initial_seconds != 0):
@@ -550,6 +558,8 @@ def export_one(args) -> int:
     pred_dir = (
         Path(args.pred_dir).resolve()
         if args.pred_dir
+        # No-semantic labels are cheap derived data: keep them with the source cache.
+        else clip_dir / "nosem_labels" if args.semantics == nosem.MODE
         else (ROOT / "exp/robotruck/clip_video" / args.clip / "preds").resolve()
     )
 
@@ -609,7 +619,8 @@ def export_one(args) -> int:
         "min_height": args.ego_min_height,
         "max_height": args.ego_max_height,
         "ground_fit_margin": 0.5,
-        "method": "semantic_ground_robust_plane/v1",
+        "method": ("height_quantile_plane/v1" if args.semantics == nosem.MODE
+                   else "semantic_ground_robust_plane/v1"),
     }
 
     if args.agg_stride != 1:
@@ -622,25 +633,34 @@ def export_one(args) -> int:
             if pp.is_file():
                 pp.unlink()
     stage_started = time.monotonic()
-    ensure_preds(
-        clip_dir=clip_dir,
-        pred_dir=pred_dir,
-        timestamps=timestamps,
-        agg_timestamps=agg_ts,
-        stride=args.stride,
-        agg_stride=args.agg_stride,
-        max_frames=args.max_frames if args.max_frames > 0 else len(timestamps),
-        config_file=args.config_file,
-        weight=args.weight,
-        grid_size=args.grid_size,
-        require_cached=getattr(args, 'require_cached_preds', False),
-    )
-    timings["prediction_wait_and_run_seconds"] = time.monotonic() - stage_started
+    if args.semantics == nosem.MODE:
+        stats = nosem.write_labels(clip_dir, pred_dir, list(timestamps) + list(agg_ts),
+                                   load_lidar_bin=load_lidar_bin)
+        print(f"[nosem] box labels frames={stats['frames']} points={stats['points']} "
+              f"dynamic={stats['dynamic_points']}", flush=True)
+        timings["box_label_seconds"] = time.monotonic() - stage_started
+    else:
+        ensure_preds(
+            clip_dir=clip_dir,
+            pred_dir=pred_dir,
+            timestamps=timestamps,
+            agg_timestamps=agg_ts,
+            stride=args.stride,
+            agg_stride=args.agg_stride,
+            max_frames=args.max_frames if args.max_frames > 0 else len(timestamps),
+            config_file=args.config_file,
+            weight=args.weight,
+            grid_size=args.grid_size,
+            require_cached=getattr(args, 'require_cached_preds', False),
+        )
+        timings["prediction_wait_and_run_seconds"] = time.monotonic() - stage_started
 
     stage_started = time.monotonic()
     static_agg = None
     if args.aggregate_static:
         cache_path = (
+            clip_dir / "nosem_labels" / f"static_voxel{args.static_voxel:g}_s{args.agg_stride}.npz"
+            if args.semantics == nosem.MODE else
             ROOT
             / "exp/robotruck/clip_video"
             / args.clip
@@ -723,11 +743,12 @@ def export_one(args) -> int:
             "ego_filter": ego_filter,
         },
         "taxonomy": {
-            "rt7": rt7.taxonomy(),
+            "rt7": nosem.occupancy_taxonomy() if args.semantics == nosem.MODE else rt7.taxonomy(),
             "fine": {
                 "n": len(vis.WAYMO_NAMES),
                 "names": list(vis.WAYMO_NAMES),
-                "colors_rgb": (vis.WAYMO_COLORS * 255.0).astype(np.uint8).tolist(),
+                "colors_rgb": (nosem.fine_colors(len(vis.WAYMO_NAMES)) if args.semantics == nosem.MODE
+                               else (vis.WAYMO_COLORS * 255.0).astype(np.uint8).tolist()),
             },
             "coarse": coarse_taxonomy(),
             "lidar_ids": {
@@ -735,6 +756,7 @@ def export_one(args) -> int:
                 "colors_rgb": [[40, 180, 255], [40, 220, 40], [255, 40, 40]],
             },
         },
+        "semantics": nosem.describe() if args.semantics == nosem.MODE else {"mode": "litept"},
         "frames": [],
         "clip": args.clip,
         "occ_voxel": args.occ_voxel,
@@ -777,6 +799,7 @@ def export_one(args) -> int:
                 camera_executor=camera_executor,
                 reuse_scene=reuse_scene,
                 shared_static=getattr(args, 'shared_static', False),
+                semantics=args.semantics,
             )
             print(f'frame ready ts={ts} seconds={time.monotonic() - started:.2f} n_occ={info["n_occ"]}', flush=True)
             return info

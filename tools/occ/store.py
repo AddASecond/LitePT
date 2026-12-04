@@ -39,7 +39,7 @@ def load_json(path: Path) -> dict[str, Any]:
 
 def raw_lidar_md5(raw: dict[str, Any]) -> str | None:
     sensors = ((raw.get("dependency") or {}).get("sensors") or {})
-    for name in ("lidar_merge_deskew", "lidar_merge", "lidar_merge_nodeskew"):
+    for name in ("lidar_merge_deskew", "lidar_merge_deskew_mos", "lidar_merge", "lidar_merge_nodeskew"):
         value = ((sensors.get(name) or {}).get("md5"))
         if isinstance(value, str) and MD5_RE.fullmatch(value):
             return value.lower()
@@ -63,14 +63,26 @@ def md5_from_backup(scene_frame: dict[str, Any], backup_root: Path | None) -> st
     sensors = ((raw.get("dependency") or {}).get("sensors") or {})
     lidar_md5s = [
         ((sensors.get(name) or {}).get("md5"))
-        for name in ("lidar_merge_deskew", "lidar_merge", "lidar_merge_nodeskew")
+        for name in ("lidar_merge_deskew", "lidar_merge_deskew_mos", "lidar_merge", "lidar_merge_nodeskew")
     ]
     for value in (*lidar_md5s, raw.get("md5")):
         if isinstance(value, str) and MD5_RE.fullmatch(value):
             return value.lower()
     return None
 
-def find_raw_frame(collection, md5: str, timestamp: int | str | None = None) -> dict[str, Any] | None:
+def backup_clip_id(scene_frame: dict[str, Any], backup_root: Path | None) -> str | None:
+    """clip_id of the materialized source frame, to scope raw lookups to an index."""
+    if backup_root is None:
+        return None
+    ts = str(scene_frame.get("timestamp") or scene_frame.get("frame_id") or "")
+    frame_json = backup_root / "frames" / ts / "frame.json"
+    return load_json(frame_json).get("clip_id") if frame_json.is_file() else None
+
+def find_raw_frame(collection, md5: str, timestamp: int | str | None = None,
+                   clip_id: str | None = None) -> dict[str, Any] | None:
+    # clip_id (when known) keeps both lookups on the (clip_id, timestamp) index
+    # instead of scanning a raw table that has no timestamp/md5 index.
+    scope = {"clip_id": clip_id} if clip_id else {}
     if timestamp is not None:
         values: list[Any] = [timestamp]
         try:
@@ -79,17 +91,19 @@ def find_raw_frame(collection, md5: str, timestamp: int | str | None = None) -> 
                 values.append(numeric)
         except (TypeError, ValueError):
             pass
-        raw = collection.find_one({"timestamp": {"$in": values}})
+        raw = collection.find_one({**scope, "timestamp": {"$in": values}})
         if raw is not None and md5 in {
             raw.get("md5"), raw_lidar_md5(raw),
             ((((raw.get("dependency") or {}).get("sensors") or {}).get("lidar_merge_nodeskew") or {}).get("md5")),
         }:
             return raw
     return collection.find_one({
+        **scope,
         "$or": [
             {"md5": md5},
             {"dependency.sensors.lidar_merge.md5": md5},
             {"dependency.sensors.lidar_merge_deskew.md5": md5},
+            {"dependency.sensors.lidar_merge_deskew_mos.md5": md5},
             {"dependency.sensors.lidar_merge_nodeskew.md5": md5},
         ]
     })
@@ -296,6 +310,14 @@ def run(
     scene = Path(scene).resolve()
     asset_root = Path(asset_root)
     index = load_json(scene / "index.json")
+    nosem = (index.get("semantics") or {}).get("mode") == "none"
+    if nosem:
+        # A distinct model identity: never upsert over semantic OCC of the same frame.
+        import nosem as NOSEM
+        model = dict(NOSEM.MODEL)
+        model_version = model["version"]
+    else:
+        model = {"name": "litept-small-waymo-semseg", "version": model_version, "taxonomy": "waymo-22"}
     raw_clip_name = raw_clip_collection or infer_collection(raw_frame_collection, "frames", "clips")
     occ_frame_name = occ_frame_collection or infer_occ_collection(raw_frame_collection)
     occ_clip_name = occ_clip_collection or infer_occ_collection(raw_clip_name)
@@ -319,7 +341,8 @@ def run(
     for entry in index.get("frames") or []:
         md5 = md5_from_backup(entry, backup)
         if source_by_timestamp is None:
-            raw = find_raw_frame(raw_frames, md5, entry.get("timestamp")) if md5 else None
+            raw = (find_raw_frame(raw_frames, md5, entry.get("timestamp"), backup_clip_id(entry, backup))
+                   if md5 else None)
         else:
             raw = source_by_timestamp.get(str(entry.get('timestamp')))
             if raw is not None and md5 not in (raw_lidar_md5(raw), raw.get('md5')):
@@ -454,10 +477,10 @@ def run(
             "schema_version": "litept_occ_frame/v2", "md5": md5,
             "timestamp": raw.get("timestamp", entry.get("timestamp")), "clip_id": clip_id,
             "bag_name": raw.get("bag_name"),
-            "tag": [split_tag] if split_tag else sorted(set((raw.get("tag") or []) + ["litept", "occ", "semseg"])),
+            "tag": [split_tag] if split_tag else sorted(set((raw.get("tag") or []) + ["litept", "occ", "nosem" if nosem else "semseg"])),
             "source": source,
             "raw_assets": {"lidar_merge": {"md5": md5, "uri": str(lidar_path)}, "cameras": cameras},
-            "model": {"name": "litept-small-waymo-semseg", "version": model_version, "taxonomy": "waymo-22"},
+            "model": model, "semantics": index.get("semantics", {"mode": "litept"}),
             "coordinate": meta.get("coordinate"), "grid": meta.get("grid"), "stats": meta.get("stats"),
             "assets": assets, "ego_pose": published_ego_pose(meta, raw),
             "geometry": meta.get('geometry', {}),
@@ -494,7 +517,7 @@ def run(
         },
         "frame_collection": occ_frame_name, "frame_count": len(prepared),
         "start_timestamp": min(timestamps), "end_timestamp": max(timestamps),
-        "model": {"name": "litept-small-waymo-semseg", "version": model_version, "taxonomy": "waymo-22"},
+        "model": model, "semantics": index.get("semantics", {"mode": "litept"}),
         "static_agg": static, "taxonomy": index.get("taxonomy"), "defaults": index.get("defaults"),
         "aggregation": index.get("aggregation"),
         "geometry_quality": index.get("geometry_quality", index.get("pose_quality")),
