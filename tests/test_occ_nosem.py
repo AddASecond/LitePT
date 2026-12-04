@@ -62,5 +62,54 @@ class DeskewedLidarTests(unittest.TestCase):
             'lidar_merge_deskew_mos': {}}}}), (None, {}))
 
 
+class CanonicalTransformTests(unittest.TestCase):
+    def test_static_transform_is_the_fixed_order_float64_formula(self):
+        rng = np.random.default_rng(0)
+        xyz = (rng.normal(size=(1000, 3)) * 300).astype(np.float32)
+        c, s = np.cos(.3), np.sin(.3)
+        T = np.array([[c, -s, 0, 12.25], [s, c, 0, -7.5], [0, 0, 1, .125], [0, 0, 0, 1]])
+        out = sag.transform_points_exact(sag.prepare_static_transform({'xyz_map': xyz}), T)
+        x, y, z = (xyz[:, i].astype(np.float64) for i in range(3))
+        for axis in range(3):
+            a, b, cc, d = T[axis]
+            np.testing.assert_array_equal(out[:, axis], (((a * x + b * y) + cc * z) + d).astype(np.float32))
+
+    def test_static_in_vehicle_uses_the_recorded_inverse(self):
+        xyz = np.array([[1, 2, 3], [100, 200, 3]], np.float32)
+        agg = {'xyz_map': xyz, 'labels': np.array([9, 9], np.uint8), 'lidar_ids': np.array([1, 2], np.uint8)}
+        T_map_v = np.eye(4); T_map_v[:3, 3] = [.5, 1.5, -.25]
+        got, labels, _ = sag.static_in_vehicle(agg, T_map_v, x_range=(-10, 10))
+        expect = sag.transform_points_exact(sag.prepare_static_transform(agg), np.linalg.inv(T_map_v))[:1]
+        np.testing.assert_array_equal(got, expect)
+        np.testing.assert_array_equal(labels, [9])
+
+
+class CompactPublishTests(unittest.TestCase):
+    def test_published_occupancy_is_narrowed_and_reproduces_centers(self):
+        import store
+        import occupancy
+        xyz = np.array([[-39.9, -199.9, -4.9], [39.9, 399.9, 19.9], [0, 0, 0]], np.float32)
+        grid = occupancy.build_occupancy(xyz, np.array([6, 2, 6], np.uint8), x_range=(-40, 40),
+                                         y_range=(-200, 400), z_range=(-5, 20), voxel=.25)
+        with tempfile.TemporaryDirectory() as directory:
+            scene = Path(directory); frame = scene / 'frames' / '1'; frame.mkdir(parents=True)
+            group = {}
+            for key, array, dtype in (('ijk', grid.ijk, 'int32'), ('centers', grid.centers, 'float32'),
+                                      ('counts', grid.counts, 'int32'), ('labels', grid.labels.astype(np.uint8), 'uint8')):
+                array.tofile(frame / key)
+                group[key] = {'uri': f'frames/1/{key}', 'dtype': dtype, 'shape': list(array.shape)}
+            meta_grid = {'origin': [-40.0, -200.0, -5.0], 'voxel': .25}
+            out = store.compact_occupancy(scene, 'frames/1', group, meta_grid)
+            self.assertNotIn('centers', out)
+            self.assertEqual(out['derived']['centers'], store.CENTERS_RULE)
+            self.assertEqual(out['ijk']['dtype'], 'uint16')
+            np.testing.assert_array_equal(np.fromfile(scene / out['ijk']['uri'], np.uint16).reshape(-1, 3), grid.ijk)
+            np.testing.assert_array_equal(np.fromfile(scene / out['counts']['uri'], np.uint16), grid.counts)
+            self.assertEqual(out['labels'], group['labels'])
+            (grid.centers + 1).tofile(frame / 'centers')
+            with self.assertRaises(ValueError):
+                store.compact_occupancy(scene, 'frames/1', group, meta_grid)
+
+
 if __name__ == '__main__':
     unittest.main()

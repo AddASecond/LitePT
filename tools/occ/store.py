@@ -191,6 +191,46 @@ def upload_group(scene: Path, group: dict | None, asset_root: Path, *, publish=N
         output[name].update(publish(path) if publish else store(path, asset_root))
     return output
 
+def _asset_bytes(scene: Path, ref) -> int:
+    if not isinstance(ref, dict) or "uri" not in ref:
+        return 0
+    if ref.get("length") is not None:
+        return int(ref["length"])
+    path = scene / ref["uri"]
+    return path.stat().st_size if path.is_file() else 0
+
+
+CENTERS_RULE = "float32(origin + (float32(ijk) + 0.5) * voxel), per axis, from frame grid"
+
+
+def compact_occupancy(scene: Path, frame_dir: str, group: dict, grid: dict) -> dict:
+    """Lossless publish form of a scene occupancy group.
+
+    ijk/counts are narrowed to uint16 when every value fits; centers are not
+    published because CENTERS_RULE reproduces them bit for bit. The scene
+    keeps its original arrays for local consumers.
+    """
+    import numpy as np
+    out = {k: v for k, v in group.items() if k != "centers"}
+    def load(key, dtype, cols):
+        return np.fromfile(scene / group[key]["uri"], dtype).reshape((-1, cols) if cols > 1 else -1)
+    ijk = load("ijk", np.int32, 3)
+    origin, voxel = (np.float32(v) for v in grid["origin"]), grid["voxel"]
+    centers = np.stack([o + (ijk[:, a].astype(np.float32) + np.float32(.5)) * np.float32(voxel)
+                        for a, o in enumerate(origin)], 1).astype(np.float32) if len(ijk) else np.zeros((0, 3), np.float32)
+    stored = load("centers", np.float32, 3)
+    if centers.view(np.uint32).tobytes() != stored.view(np.uint32).tobytes():
+        raise ValueError(f"{frame_dir}: stored centers are not reproducible from ijk")
+    for key, array, cols in (("ijk", ijk, 3), ("counts", load("counts", np.int32, 1), 1)):
+        if len(array) and (array.min() < 0 or array.max() > np.iinfo(np.uint16).max):
+            continue
+        path = scene / frame_dir / f"publish_occ_{key}.u16.bin"
+        array.astype(np.uint16).tofile(path)
+        out[key] = {**group[key], "uri": str(path.relative_to(scene)), "dtype": "uint16"}
+    out["derived"] = {"centers": CENTERS_RULE}
+    return out
+
+
 def gridfs_publisher(db, bucket_name: str):
     from gridfs import GridFSBucket
     if not re.fullmatch(r"[\w-]+", bucket_name):
@@ -300,6 +340,8 @@ def run(
     s3_endpoint: str | None = None,
     source_documents=None,
     prepublished=None,
+    occ_only: bool = False,
+    raw_status_field: str = "",
 ) -> int:
     if asset_storage not in ("file", "gridfs", "s3"):
         raise ValueError("asset_storage must be file, gridfs or s3")
@@ -355,6 +397,13 @@ def run(
         clip_ids.add(raw.get("clip_id"))
         ts = str(entry.get("timestamp") or entry.get("frame_id"))
         meta = load_json(scene / (entry.get("meta_uri") or f"frames/{ts}/meta.json"))
+        if occ_only:
+            # Publish only the new product, losslessly narrowed. Points/static
+            # aggregates are intermediates; the single-frame cloud is the source lidar.
+            meta = {**meta, "assets": {
+                "occupancy": compact_occupancy(scene, entry.get("dir") or f"frames/{ts}",
+                                               meta["assets"]["occupancy"], meta["grid"]),
+                "cameras": meta["assets"].get("cameras") or []}}
         validate_camera_assets(meta, cameras)
         published_ego_pose(meta, raw)
         validate_scene_assets(scene, meta.get('assets') or {})
@@ -365,7 +414,8 @@ def run(
     raw_clip = raw_clips.find_one({"clip_id": clip_id}) if source_documents is None else source_clip
     if raw_clip is None:
         raise RuntimeError(f"raw clip {clip_id} absent from {raw_clip_name}")
-    validate_scene_assets(scene, index.get('static_agg'))
+    static_ref = None if occ_only else index.get('static_agg')
+    validate_scene_assets(scene, static_ref)
 
     print(json.dumps({
         "mode": f"write-{asset_storage}" if write else "dry-run", "scene": str(scene),
@@ -374,6 +424,12 @@ def run(
         "occ": {"frames": occ_frame_name, "clips": occ_clip_name,
                 "asset_storage": asset_storage, "gridfs_bucket": gridfs_bucket,
                 "asset_root": str(asset_root.resolve()) if asset_storage == 'file' else None},
+        "publish_plan": {
+            "occ_only": occ_only, "static_agg": static_ref is not None,
+            "groups": sorted({k for _, _, m, _, _ in prepared for k, v in (m.get("assets") or {}).items() if v}),
+            "occupancy_bytes": sum(_asset_bytes(scene, ref) for _, _, m, _, _ in prepared
+                                   for ref in ((m.get("assets") or {}).get("occupancy") or {}).values()),
+            "raw_status_field": raw_status_field or None},
     }, default=str, indent=2), flush=True)
     if not write:
         return 0
@@ -401,7 +457,7 @@ def run(
                 if not camera.get('md5') or camera['md5'] != sensors.get(camera['name'], {}).get('md5'):
                     raise ValueError(f"Scene camera differs from source: {camera['name']}")
             require_uploaded(meta['assets'])
-        require_uploaded(index.get('static_agg'))
+        require_uploaded(static_ref)
     elif asset_storage == 's3':
         from s3_assets import s3_publisher
         publish = s3_publisher(s3_bucket, s3_prefix, s3_mount_root,
@@ -428,7 +484,7 @@ def run(
                 for child in value:
                     yield from paths_in(child)
         paths = sorted(set(paths_in([meta['assets'] for _, _, meta, _, _ in prepared]
-                                    + [index.get('static_agg')])))
+                                    + [static_ref])))
         references = {}
         started = time.monotonic()
         total_bytes = 0
@@ -503,7 +559,7 @@ def run(
         if number % 10 == 0 or number == len(prepared):
             print(f"uploaded {number}/{len(prepared)}", flush=True)
 
-    static = upload_group(scene, index.get("static_agg"), asset_root, publish=publish)
+    static = upload_group(scene, static_ref, asset_root, publish=publish)
     timestamps = [raw.get("timestamp") for _, raw, _, _, _ in prepared]
     clip_doc = {
         "schema_version": "litept_occ_clip/v2", "clip_id": clip_id,
@@ -529,6 +585,9 @@ def run(
         {"source.clip_collection": raw_clip_name, "source.clip_id": clip_id, "model.version": model_version},
         {"$set": clip_doc, "$setOnInsert": {"created_at": now}}, upsert=True,
     )
+    if raw_status_field:
+        # The source clip only gains a status flag; OCC lives in its own tables.
+        raw_clips.update_one({"_id": raw_clip["_id"]}, {"$set": {raw_status_field: "occ_labeled"}})
     print("content-addressed OCC store complete", flush=True)
     return 0
 

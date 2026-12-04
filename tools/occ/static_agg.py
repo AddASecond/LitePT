@@ -430,13 +430,27 @@ def load_or_build_static_aggregate(
 
 
 def prepare_static_transform(agg):
-    """Initialize immutable homogeneous input before concurrent readers."""
+    """Initialize the immutable float64 map columns before concurrent readers."""
     xyz_m = agg['xyz_map']
-    if agg.get('_homogeneous_source') is not xyz_m:
-        agg['_homogeneous_map'] = np.hstack([xyz_m.astype(np.float64),
-                                            np.ones((len(xyz_m), 1), dtype=np.float64)])
-        agg['_homogeneous_source'] = xyz_m
-    return agg['_homogeneous_map']
+    if agg.get('_columns_source') is not xyz_m:
+        agg['_map_columns'] = tuple(np.ascontiguousarray(xyz_m[:, axis], dtype=np.float64) for axis in range(3))
+        agg['_columns_source'] = xyz_m
+    return agg['_map_columns']
+
+
+def transform_points_exact(columns, T: np.ndarray) -> np.ndarray:
+    """Canonical map -> vehicle transform of float32 points, returned as float32.
+
+    Each output is ((T0*x + T1*y) + T2*z) + T3 in IEEE float64, one rounding to
+    float32: no BLAS summation order, so every machine and every reader of the
+    shared-static layout (occ_viewer shared-points.mjs) reproduces it bit for bit.
+    """
+    x, y, z = columns
+    out = np.empty((len(x), 3), np.float32)
+    for axis in range(3):
+        a, b, c, d = (float(v) for v in T[axis, :4])
+        out[:, axis] = a * x + b * y + c * z + d
+    return out
 
 
 def static_in_vehicle(
@@ -453,11 +467,9 @@ def static_in_vehicle(
         z = np.zeros((0, 3), np.float32)
         e = np.zeros((0,), np.int32)
         return z, e, e
+    # T_vehicle_map is the value recorded in shared-static frame metadata.
     T_v_map = np.linalg.inv(T_map_vehicle)
-    # Keep the same homogeneous float64 matmul and point order as the reference.
-    # The map is immutable; avoid rebuilding its Nx4 input for every frame.
-    homogeneous = prepare_static_transform(agg)
-    xyz_v = (T_v_map @ homogeneous.T).T[:, :3].astype(np.float32)
+    xyz_v = transform_points_exact(prepare_static_transform(agg), T_v_map)
     lab = agg["labels"]
     lid = agg["lidar_ids"]
     m = np.ones(xyz_v.shape[0], dtype=bool)

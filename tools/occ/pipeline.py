@@ -171,6 +171,13 @@ def run(
     write: bool = False,
     semantics: str = "litept",
     timings_dir: str = "",
+    occ_only: bool = False,
+    raw_status_field: str = "",
+    s3_bucket: str = "",
+    s3_prefix: str = "occ_assets",
+    s3_mount_root: str = "",
+    s3_endpoint: str | None = None,
+    s3_profile: str | None = None,
 ) -> int:
     raw_clip_collection = raw_clip_collection or STORE.infer_collection(
         raw_frame_collection, "frames", "clips"
@@ -195,6 +202,9 @@ def run(
             "--max-frames", str(max_frames),
             "--export-points",
             "--aggregate-static",
+            # Static points once per clip, per-frame dynamic points only
+            # (clip_static_plus_frame_dynamic/v1): bit-exact, ~700 MB/frame less.
+            "--shared-static",
             "--semantics", semantics,
             *(["--timings-dir", timings_dir] if timings_dir else []),
         ])
@@ -217,6 +227,13 @@ def run(
         gridfs_bucket=gridfs_bucket,
         split_tag=split_tag,
         write=write,
+        occ_only=occ_only,
+        raw_status_field=raw_status_field,
+        s3_bucket=s3_bucket,
+        s3_prefix=s3_prefix,
+        s3_mount_root=s3_mount_root,
+        s3_endpoint=s3_endpoint,
+        s3_profile=s3_profile,
     )
 
 def main(argv: list[str] | None = None) -> int:
@@ -232,7 +249,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-root", default="exp/robotruck/raw_volume_cache")
     ap.add_argument("--scene-root", default="exp/robotruck/occ_scenes")
     ap.add_argument("--asset-root", default="/data/rawdata-4/occupancy")
-    ap.add_argument("--asset-storage", choices=("file", "gridfs"), default="file")
+    ap.add_argument("--asset-storage", choices=("file", "gridfs", "s3"), default="file")
+    ap.add_argument("--s3-bucket", default="")
+    ap.add_argument("--s3-prefix", default="occ_assets")
+    ap.add_argument("--s3-mount-root", default="", help="Consumer bucket mount, e.g. /mnt/buckets/<bucket>")
+    ap.add_argument("--s3-endpoint", default=None)
+    ap.add_argument("--s3-profile", default=None)
+    ap.add_argument("--occ-only", action="store_true",
+                    help="Publish only OCC voxels; cameras reference rawdata, no points/static aggregates")
+    ap.add_argument("--raw-status-field", default="",
+                    help="On --write, set this field to 'occ_labeled' on the source clip (e.g. occ_status)")
     ap.add_argument("--gridfs-bucket", default="occ_blobs")
     ap.add_argument("--split-tag", choices=("train", "val"), default="")
     ap.add_argument("--stride", type=int, default=1)
@@ -264,6 +290,13 @@ def main(argv: list[str] | None = None) -> int:
         write=args.write,
         semantics=args.semantics,
         timings_dir=args.timings_dir,
+        occ_only=args.occ_only,
+        raw_status_field=args.raw_status_field,
+        s3_bucket=args.s3_bucket,
+        s3_prefix=args.s3_prefix,
+        s3_mount_root=args.s3_mount_root,
+        s3_endpoint=args.s3_endpoint,
+        s3_profile=args.s3_profile,
     )
 
 if __name__ == "__main__":
