@@ -21,6 +21,15 @@ class NoSemanticsTests(unittest.TestCase):
         np.testing.assert_array_equal(labels, [nosem.DYNAMIC_ID, nosem.STATIC_ID, nosem.STATIC_ID])
         np.testing.assert_array_equal(sag.static_mask_from_labels(labels), [False, True, True])
 
+    def test_boxes_grow_by_fixed_margins(self):
+        # Heading +y, l=4 w=2 h=2: front/back +0.3, sides +0.2, top/bottom +0.15.
+        meta = {'groundtruth': {'lidar_od_prelabel': {'objects': [
+            {'box_lidar': [0, 10, 0, 4, 2, 2, np.pi / 2, 0, 25, 0]}]}}}
+        xyz = np.array([[0, 7.75, 0], [0, 7.65, 0], [0, 12.25, 0], [1.15, 10, 0], [1.25, 10, 0],
+                        [0, 10, 1.1], [0, 10, 1.2]], np.float32)
+        labels = nosem.frame_labels(xyz, meta)
+        np.testing.assert_array_equal(labels == nosem.DYNAMIC_ID, [True, False, True, True, False, True, False])
+
     def test_without_boxes_everything_is_static(self):
         labels = nosem.frame_labels(np.zeros((4, 3), np.float32), {})
         self.assertTrue((labels == nosem.STATIC_ID).all())

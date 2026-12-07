@@ -12,6 +12,10 @@ The codes carry no class meaning; the scene and frame taxonomies say so
 (``semantics.mode == "none"``) and rename the two RT7 slots in use.
 Without boxes every point is static, so moving objects smear in the clip
 aggregate.
+
+Boxes are grown by fixed margins (front/back MARGIN_END, sides MARGIN_SIDE,
+top/bottom MARGIN_TOP): moving objects leave returns just past the fitted box
+faces (mostly behind), which would otherwise be aggregated as static ghosts.
 """
 from __future__ import annotations
 
@@ -25,12 +29,16 @@ import rt7
 import static_agg as sag
 
 MODE = "none"
-VERSION = "box-labels/v1"
+VERSION = "box-labels/v2-margin"
 DYNAMIC_ID = 0   # Waymo "Car": in WAYMO_DYNAMIC_IDS, RT7 slot 2
 STATIC_ID = 9    # Waymo "Pole": in WAYMO_STATIC_IDS, not ground, RT7 slot 6
 DYNAMIC_COLOR = [255, 51, 38]
 STATIC_COLOR = [170, 170, 170]
 UNUSED_COLOR = [90, 90, 90]
+# Fixed box growth in metres.
+MARGIN_SIDE = 0.2
+MARGIN_TOP = 0.15
+MARGIN_END = 0.3
 MODEL = {"name": "none", "version": f"nosem-{VERSION}", "taxonomy": "none"}
 
 assert DYNAMIC_ID in sag.WAYMO_DYNAMIC_IDS and STATIC_ID in sag.WAYMO_STATIC_IDS
@@ -41,6 +49,7 @@ def describe() -> dict:
     return {
         "mode": MODE, "version": VERSION, "model": None,
         "dynamic": "points inside dependency.oracle or groundtruth.lidar_od_prelabel boxes",
+        "box_growth": {"side_m": MARGIN_SIDE, "top_bottom_m": MARGIN_TOP, "front_back_m": MARGIN_END},
         "static": "all other points",
         "point_codes": {"dynamic": DYNAMIC_ID, "static": STATIC_ID},
         "occupancy_codes": {"dynamic": int(rt7.WAYMO_TO_RT7[DYNAMIC_ID]),
@@ -49,10 +58,35 @@ def describe() -> dict:
     }
 
 
+def _in_box(xyz, center, length, width, height, yaw):
+    """Oriented box grown by the fixed margins."""
+    d = xyz - np.asarray(center, np.float32)
+    c, s = np.cos(yaw), np.sin(yaw)
+    lx = c * d[:, 0] + s * d[:, 1]
+    ly = -s * d[:, 0] + c * d[:, 1]
+    return ((np.abs(lx) <= 0.5 * length + MARGIN_END) & (np.abs(ly) <= 0.5 * width + MARGIN_SIDE)
+            & (np.abs(d[:, 2]) <= 0.5 * height + MARGIN_TOP))
+
+
 def frame_labels(xyz: np.ndarray, meta: dict) -> np.ndarray:
     oracle = (((meta.get("dependency") or {}).get("oracle") or {}).get("objects") or [])
     od = (((meta.get("groundtruth") or {}).get("lidar_od_prelabel") or {}).get("objects") or [])
-    inside = sag.points_in_oracle_boxes(xyz, oracle) | sag.points_in_lidar_od_prelabel_boxes(xyz, od)
+    xyz = np.asarray(xyz, np.float32)
+    inside = np.zeros(len(xyz), bool)
+    for obj in od:
+        box = obj.get("box_lidar")
+        if not isinstance(box, list) or len(box) < 7:
+            continue
+        x, y, z, length, width, height, yaw = map(float, box[:7])
+        inside |= _in_box(xyz, (x, y, z), length, width, height, yaw)
+    for obj in oracle:
+        c, size = obj.get("center_imu"), obj.get("size")
+        if c is None or size is None:
+            continue
+        length, width, height = map(float, size[:3])
+        yaw = obj.get("orientation_imu")
+        yaw = np.pi / 2 if yaw is None else float(yaw)   # legacy: length along vehicle y
+        inside |= _in_box(xyz, c, length, width, height, yaw)
     return np.where(inside, DYNAMIC_ID, STATIC_ID).astype(np.int32)
 
 
