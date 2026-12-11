@@ -85,7 +85,8 @@ def lidar_reference_timestamp(meta: dict, fallback=None) -> int:
     return int(sensor.get('timestamp') or meta.get('timestamp') or fallback)
 
 
-def ground_aware_ego_keep_mask(xyz: np.ndarray, labels: np.ndarray, config: dict | None) -> tuple[np.ndarray, dict]:
+def ground_aware_ego_keep_mask(xyz: np.ndarray, labels: np.ndarray, config: dict | None,
+                             *, ground_mask=None) -> tuple[np.ndarray, dict]:
     """Remove above-ground self returns only inside a configured XY footprint."""
     keep = np.ones(len(xyz), dtype=bool)
     if not config or not config.get("enabled", True) or not len(xyz):
@@ -93,7 +94,15 @@ def ground_aware_ego_keep_mask(xyz: np.ndarray, labels: np.ndarray, config: dict
     x0, x1 = map(float, config["x_range"])
     y0, y1 = map(float, config["y_range"])
     margin = float(config.get("ground_fit_margin", 0.5))
-    fit = (np.isin(np.asarray(labels).reshape(-1), list(WAYMO_GROUND_IDS))
+    if ground_mask is None:
+        if labels is None:
+            raise ValueError('Ground evidence is required')
+        ground_mask = np.isin(np.asarray(labels).reshape(-1), list(WAYMO_GROUND_IDS))
+    else:
+        ground_mask = np.asarray(ground_mask)
+        if ground_mask.shape != (len(xyz),) or ground_mask.dtype != np.bool_:
+            raise ValueError('Invalid explicit geometric ground evidence')
+    fit = (ground_mask
            & (xyz[:, 0] >= x0 - 6.0) & (xyz[:, 0] <= x1 + 6.0)
            & (xyz[:, 1] >= y0 - 12.0) & (xyz[:, 1] <= y1 + 12.0)
            & ~((xyz[:, 0] >= x0 - margin) & (xyz[:, 0] <= x1 + margin)
