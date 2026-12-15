@@ -356,7 +356,9 @@ if __name__ == "__main__":
     file_list = glob.glob(
         os.path.join(os.path.abspath(config.dataset_root), "*", "*.tfrecord")
     )
-    assert len(file_list) == 1150
+    # full release has 1150 tfrecords (798 train / 202 val / 150 test); allow partial
+    if len(file_list) != 1150:
+        print(f"Warning: found {len(file_list)} tfrecords (full release has 1150)")
 
     # Create output directories
     for split in config.splits:

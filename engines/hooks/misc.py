@@ -277,6 +277,16 @@ class CheckpointLoader(HookBase):
                 if comm.get_world_size() == 1:
                     key = key[7:]  # module.xxx.xxx -> xxx.xxx
                 weight[key] = value
+            # drop weights whose shape differs (e.g. a seg head with another class count)
+            model_state = self.trainer.model.state_dict()
+            skipped = [
+                k for k, v in weight.items()
+                if k in model_state and model_state[k].shape != v.shape
+            ]
+            for k in skipped:
+                weight.pop(k)
+            if skipped:
+                self.trainer.logger.info(f"Skipped shape-mismatched keys: {skipped}")
             load_state_info = self.trainer.model.load_state_dict(
                 weight, strict=self.strict
             )

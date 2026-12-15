@@ -21,8 +21,10 @@ from tqdm import tqdm
 
 @HOOKS.register_module()
 class SemSegEvaluator(HookBase):
-    def __init__(self, write_cls_iou=True):
+    def __init__(self, write_cls_iou=True, metric_exclude=()):
         self.write_cls_iou = write_cls_iou
+        # class indices left out of the mIoU used for model selection (e.g. Noise)
+        self.metric_exclude = tuple(metric_exclude)
 
     def before_train(self):
         if self.trainer.writer is not None and self.trainer.cfg.enable_wandb:
@@ -87,9 +89,16 @@ class SemSegEvaluator(HookBase):
         target = self.trainer.storage.history("val_target").total
         iou_class = intersection / (union + 1e-10)
         acc_class = intersection / (target + 1e-10)
-        m_iou = np.mean(iou_class)
-        m_acc = np.mean(acc_class)
+        keep = [i for i in range(len(iou_class)) if i not in self.metric_exclude]
+        m_iou = np.mean(iou_class[keep])
+        m_acc = np.mean(acc_class[keep])
         all_acc = sum(intersection) / (sum(target) + 1e-10)
+        if self.metric_exclude:
+            self.trainer.logger.info(
+                "Val mIoU over all classes {:.4f}; metric excludes {}".format(
+                    np.mean(iou_class), list(self.metric_exclude)
+                )
+            )
         self.trainer.logger.info(
             "Val result: mIoU/mAcc/allAcc {:.4f}/{:.4f}/{:.4f}.".format(
                 m_iou, m_acc, all_acc

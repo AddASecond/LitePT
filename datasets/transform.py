@@ -100,6 +100,18 @@ class Update(object):
 
 
 @TRANSFORMS.register_module()
+class AddHeadId(object):
+    """Attach a per-point head id (dataset index) used by MultiHeadSegmentor."""
+
+    def __init__(self, head=0):
+        self.head = head
+
+    def __call__(self, data_dict):
+        data_dict["head"] = np.full(data_dict["coord"].shape[0], self.head, dtype=np.int64)
+        return data_dict
+
+
+@TRANSFORMS.register_module()
 class ToTensor(object):
     def __call__(self, data):
         if isinstance(data, torch.Tensor):
