@@ -87,7 +87,7 @@ def main():
     w("| Dataset | Split used for reporting | Frames | Classes | Primary metric |")
     w("|:-|:-|-:|-:|:-|")
     w("| Waymo Open Dataset v1.4.3 (semantic segmentation) | official `validation` (202 segments) | 5,976 | 22 | mIoU (22 classes) |")
-    w("| rt9-v1 (in-house human labels) | `test_clip`: 4 held-out clips, never used for selection | 240 | 9 | mIoU over 8 classes (without Noise) |")
+    w("| rt9-v1 (in-house human labels) | `test_clip`: 4 held-out clips, never used for selection | 240 | 9 | mIoU over all 9 classes (Noise included) |")
     w("\nrt9 split (fixed in `data/rt9/split.json`, seed 0): train 1,944 frames (36 clips) / val_frame 216 frames "
       "(10% of the frames of each train clip, used only for checkpoint selection) / test_clip 240 frames (4 clips). "
       "Waymo training uses the official `training` split (798 segments, 23,691 frames).\n")
@@ -106,14 +106,14 @@ def main():
     w("")
 
     w("## rt9-v1 test_clip\n")
-    w("| Run | Description | mIoU 8 cls (w/o Noise) | mIoU 9 cls | mIoU 7 mappable cls |")
+    w("| Run | Description | **mIoU 9 cls (primary)** | mIoU 8 cls (w/o Noise) | mIoU 7 mappable cls |")
     w("|:-|:-|-:|-:|-:|")
     for t, r, d in rt9:
         if r is None:
             w(f"| {t} | {d} | pending | pending | |")
             continue
         a = r["all"]
-        w(f"| {t} | {d} | {pct(a.get('mIoU_excl'))} | {pct(a['mIoU'])} | {pct(a.get('mIoU_mapped'))} |")
+        w(f"| {t} | {d} | **{pct(a['mIoU'])}** | {pct(a.get('mIoU_excl'))} | {pct(a.get('mIoU_mapped'))} |")
     w("\nZero-shot class merge (H0): Drivable ← Road, Lane Marker; undrivable ← Other Ground, Walkable, Sidewalk; "
       "Movable ← Car, Truck, Bus, Other Vehicle, Motorcyclist, Bicyclist, Pedestrian, Bicycle, Motorcycle; "
       "Curb ← Curb; Vegetation ← Vegetation, Tree Trunk; Building ← Building; "
@@ -122,7 +122,7 @@ def main():
     w("### rt9 per-class IoU (test_clip)\n")
     w(class_table([(t, r) for t, r, _ in rt9], RT9_SHORT))
     w("")
-    w("### rt9 per-clip mIoU, 8 classes (test_clip)\n")
+    w("### rt9 per-clip mIoU, 9 classes (test_clip)\n")
     clips = []
     for _, r, _ in rt9:
         if r:
@@ -133,13 +133,13 @@ def main():
         w("|:-|" + "|".join(["-:"] * len(clips)) + "|")
         for t, r, _ in rt9:
             if r:
-                w(f"| {t} | " + " | ".join(pct(r["per_clip"][c].get("mIoU_excl")) for c in clips) + " |")
+                w(f"| {t} | " + " | ".join(pct(r["per_clip"][c]["mIoU"]) for c in clips) + " |")
         w("")
         w("Full clip ids: " + ", ".join(f"`{c}`" for c in clips) + ".\n")
 
     w("## Targets for the new model\n")
     w("- Waymo: mIoU at least W0 + 0.5, no class down by more than 2 points.")
-    w("- rt9 test_clip: 8-class mIoU at least H1 + 1.0, better on at least 3 of the 4 clips, no drop on Movable, Unmovable, Curb or undrivable.")
+    w("- rt9 test_clip: 9-class mIoU (Noise included) at least H1 + 1.0, better on at least 3 of the 4 clips (9-class), no drop on Movable, Unmovable, Curb, undrivable or Noise.")
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     open(args.out, "w").write("\n".join(out) + "\n")
     print("wrote", args.out)

@@ -22,7 +22,7 @@ Implementation notes:
 | Dataset | Split used for reporting | Frames | Classes | Primary metric |
 |:-|:-|-:|-:|:-|
 | Waymo Open Dataset v1.4.3 (semantic segmentation) | official `validation` (202 segments) | 5,976 | 22 | mIoU (22 classes) |
-| rt9-v1 (in-house human labels) | `test_clip`: 4 held-out clips, never used for selection | 240 | 9 | mIoU over 8 classes (without Noise) |
+| rt9-v1 (in-house human labels) | `test_clip`: 4 held-out clips, never used for selection | 240 | 9 | mIoU over all 9 classes (Noise included) |
 
 rt9 split (fixed in `data/rt9/split.json`, seed 0): train 1,944 frames (36 clips) / val_frame 216 frames (10% of the frames of each train clip, used only for checkpoint selection) / test_clip 240 frames (4 clips). Waymo training uses the official `training` split (798 segments, 23,691 frames).
 
@@ -46,11 +46,11 @@ README reference for the released checkpoint: 73.1 val mIoU.
 
 ## rt9-v1 test_clip
 
-| Run | Description | mIoU 8 cls (w/o Noise) | mIoU 9 cls | mIoU 7 mappable cls |
+| Run | Description | **mIoU 9 cls (primary)** | mIoU 8 cls (w/o Noise) | mIoU 7 mappable cls |
 |:-|:-|-:|-:|-:|
-| H0 | Released LitePT-S, zero-shot, Waymo 22 classes merged to rt9 9 classes | 38.47 | 34.20 | 43.97 |
-| H1 (best) | Released recipe fine-tuned on rt9 train only; checkpoint with best val_frame mIoU | 72.77 | 67.86 | – |
-| H1 (last) | Same run, last epoch (epoch 50) | 72.65 | 67.75 | – |
+| H0 | Released LitePT-S, zero-shot, Waymo 22 classes merged to rt9 9 classes | **34.20** | 38.47 | 43.97 |
+| H1 (best) | Released recipe fine-tuned on rt9 train only; checkpoint with best val_frame mIoU | **67.86** | 72.77 | – |
+| H1 (last) | Same run, last epoch (epoch 50) | **67.75** | 72.65 | – |
 
 Zero-shot class merge (H0): Drivable ← Road, Lane Marker; undrivable ← Other Ground, Walkable, Sidewalk; Movable ← Car, Truck, Bus, Other Vehicle, Motorcyclist, Bicyclist, Pedestrian, Bicycle, Motorcycle; Curb ← Curb; Vegetation ← Vegetation, Tree Trunk; Building ← Building; Unmovable ← Sign, Traffic Light, Pole, Construction Cone. Fence and Noise have no Waymo source, so for H0 they are 0 in the 8 and 9 class mIoU; the 7 mappable class mIoU leaves them out.
 
@@ -62,17 +62,17 @@ Zero-shot class merge (H0): Drivable ← Road, Lane Marker; undrivable ← Other
 | H1 (best) | 86.86 | 40.56 | 80.42 | 66.90 | 84.28 | 80.88 | 65.34 | 76.97 | 28.55 |
 | H1 (last) | 86.93 | 39.73 | 80.52 | 66.67 | 84.20 | 80.82 | 65.30 | 77.05 | 28.56 |
 
-### rt9 per-clip mIoU, 8 classes (test_clip)
+### rt9 per-clip mIoU, 9 classes (test_clip)
 
 | Run | 72034e93 | 9fa80015 | ae22f40f | b9a5b1aa |
 |:-|-:|-:|-:|-:|
-| H0 | 35.17 | 44.02 | 34.70 | 41.22 |
-| H1 (best) | 75.61 | 60.33 | 64.46 | 80.11 |
-| H1 (last) | 75.61 | 60.10 | 64.30 | 80.09 |
+| H0 | 31.27 | 39.13 | 30.85 | 36.64 |
+| H1 (best) | 70.67 | 58.70 | 58.99 | 75.91 |
+| H1 (last) | 70.69 | 58.48 | 58.83 | 75.90 |
 
 Full clip ids: `72034e93-78ff-49bc-9a77-fdf853c00038`, `9fa80015-7910-4d4e-b43f-1304bc2bca25`, `ae22f40f-d3e0-4a0a-ad20-f7f5195993a9`, `b9a5b1aa-2cc3-4016-8f10-d045394cec41`.
 
 ## Targets for the new model
 
 - Waymo: mIoU at least W0 + 0.5, no class down by more than 2 points.
-- rt9 test_clip: 8-class mIoU at least H1 + 1.0, better on at least 3 of the 4 clips, no drop on Movable, Unmovable, Curb or undrivable.
+- rt9 test_clip: 9-class mIoU (Noise included) at least H1 + 1.0, better on at least 3 of the 4 clips (9-class), no drop on Movable, Unmovable, Curb, undrivable or Noise.

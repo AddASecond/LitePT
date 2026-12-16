@@ -126,6 +126,6 @@ hooks = [
     dict(type="ModelHook"),
     dict(type="IterationTimer", warmup_iter=2),
     dict(type="InformationWriter"),
-    dict(type="SemSegEvaluator", metric_exclude=[8]),
+    dict(type="SemSegEvaluator", metric_exclude=[]),
     dict(type="CheckpointSaver", save_freq=None),
 ]

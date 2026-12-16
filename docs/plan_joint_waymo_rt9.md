@@ -103,7 +103,7 @@ Every run records config, seed, per-class IoU and per-clip results.
 
 ## 7. Open questions
 
-- mIoU over 8 classes (without Noise) as the primary number, with 9-class mIoU also reported?
+- ~~mIoU over 8 classes as primary?~~ Decided 2026-12-16: the primary rt9 metric is 9-class mIoU with Noise included; 8-class is reported as secondary. Checkpoint selection on val_frame also uses all 9 classes.
 - Thresholds: Waymo +0.5, ours +1.0?
 - Definition of Movable: assumed to be static but movable objects (for example parked vehicles), since moving ones are removed by `removed_dynamic`.
 - GPUs: 0, 1 and 5 are free on the shared machine.
