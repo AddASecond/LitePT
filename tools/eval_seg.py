@@ -1,19 +1,29 @@
 """
-Evaluate a semantic segmentation checkpoint on one split, on original points.
+Evaluate a semantic segmentation checkpoint with the official LitePT test
+protocol (the one behind the README numbers), plus per-clip results and
+optional class mapping.
 
-The same code scores every baseline and every new model:
-  * predictions are made on 0.05 m voxels and mapped back to all points
-  * IoU accumulates intersection/union over the whole split (as in training)
-  * optional TTA: average softmax over 4 z-rotations (0, 90, 180, 270 deg)
-  * per-clip mIoU (clip = sequence folder) and an optional excluded-class mIoU
-  * optional label mapping of predictions (e.g. Waymo 22 -> rt9 9, zero-shot)
+Protocol (copied from configs/waymo/semseg-litept-small-v1m1.py data.test and
+engines/test.py SemSegTester, applied to every dataset alike):
+  * GridSample 0.025 (train mode, keep inverse) on the raw frame
+  * TTA: z-rotations 0/90/180/270 deg (--no_tta keeps only 0 deg)
+  * GridSample 0.05 in test mode -> fragments that together cover every point
+  * softmax summed over fragments and rotations, fp32 inference (no autocast);
+    fragments are batched for speed (--frag_batch 1 reproduces the tester loop)
+  * prediction mapped back to original points through the inverse
+  * IoU from intersection/union accumulated over the whole split
+
+Extras: per-clip IoU (clip = sequence folder), --exclude (e.g. Noise) for a
+secondary mIoU, --map waymo_to_rt9 for zero-shot scoring of a Waymo model,
+--head to pick a MultiHeadSegmentor head.
 
 Example:
   python tools/eval_seg.py --config configs/waymo/semseg-litept-small-v1m1.py \
-      --weight model_best.pth --data_root data/waymo --split validation --tta
+      --weight model_best.pth --data_root data/waymo --split validation
 """
 
 import argparse
+import copy
 import json
 import os
 import sys
@@ -22,14 +32,17 @@ from collections import defaultdict
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import torch.utils.data
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from datasets.builder import build_dataset  # noqa: E402
-from datasets.transform import Compose  # noqa: E402
+from datasets.utils import collate_fn  # noqa: E402
 from models import build_model  # noqa: E402
 from utils.config import Config  # noqa: E402
+
+PROTOCOL_CONFIG = "configs/waymo/semseg-litept-small-v1m1.py"
 
 # Waymo 22 classes -> rt9-v1; Fence (7) and Noise (8) have no Waymo source
 WAYMO_TO_RT9 = {
@@ -43,35 +56,36 @@ WAYMO_TO_RT9 = {
 }
 
 
-class TTADataset(torch.utils.data.Dataset):
-    def __init__(self, base, angles, grid_size, head):
+def protocol_test_cfg(data_root, split, head, tta):
+    proto = Config.fromfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                         PROTOCOL_CONFIG))
+    test = copy.deepcopy(proto.data.test)
+    test.data_root = data_root
+    test.split = split
+    test.type = "WaymoDataset"
+    if not tta:
+        test.test_cfg.aug_transform = test.test_cfg.aug_transform[:1]  # 0 deg only
+    if head is not None:
+        post = list(test.test_cfg.post_transform)
+        post.insert(0, dict(type="AddHeadId", head=head))
+        for t in post:
+            if t["type"] == "Collect":
+                t["keys"] = tuple(t["keys"]) + ("head",)
+        test.test_cfg.post_transform = post
+    return test
+
+
+class WithClip(torch.utils.data.Dataset):
+    def __init__(self, base):
         self.base = base
-        self.views = []
-        for a in angles:
-            self.views.append(
-                Compose(
-                    [
-                        dict(type="RandomRotateTargetAngle", angle=[a], axis="z", center=[0, 0, 0], p=1),
-                        dict(type="GridSample", grid_size=grid_size, hash_type="fnv", mode="train",
-                             return_grid_coord=True, return_inverse=True),
-                        dict(type="AddHeadId", head=head),
-                        dict(type="ToTensor"),
-                        dict(type="Collect", keys=("coord", "grid_coord", "inverse", "head"),
-                             feat_keys=("coord", "strength")),
-                    ]
-                )
-            )
 
     def __len__(self):
         return len(self.base)
 
     def __getitem__(self, idx):
-        data = self.base.get_data(idx)
-        name = self.base.get_data_name(idx)
-        clip = os.path.basename(os.path.dirname(self.base.data_list[idx]))
-        segment = data["segment"].reshape(-1).astype(np.int64)
-        views = [v(dict(coord=data["coord"].copy(), strength=data["strength"].copy())) for v in self.views]
-        return dict(name=name, clip=clip, segment=segment, views=views)
+        item = self.base[idx]
+        item["clip"] = os.path.basename(os.path.dirname(self.base.data_list[idx]))
+        return item
 
 
 def confusion(pred, gt, n, ignore=-1):
@@ -88,7 +102,7 @@ def iou_from_conf(conf):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", required=True)
+    ap.add_argument("--config", required=True, help="model config")
     ap.add_argument("--weight", required=True)
     ap.add_argument("--data_root", required=True)
     ap.add_argument("--split", required=True)
@@ -97,10 +111,10 @@ def main():
     ap.add_argument("--names", default=None, help="comma separated class names of the ground truth")
     ap.add_argument("--map", choices=["none", "waymo_to_rt9"], default="none")
     ap.add_argument("--exclude", default="", help="class ids left out of the secondary mIoU, e.g. 8")
-    ap.add_argument("--tta", action="store_true")
-    ap.add_argument("--grid_size", type=float, default=0.05)
+    ap.add_argument("--no_tta", action="store_true")
     ap.add_argument("--max_frames", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--frag_batch", type=int, default=32, help="fragments per forward pass")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -108,49 +122,53 @@ def main():
     model = build_model(cfg.model).cuda().eval()
     ckpt = torch.load(args.weight, map_location="cpu", weights_only=False)
     state = {k[7:] if k.startswith("module.") else k: v for k, v in ckpt["state_dict"].items()}
-    info = model.load_state_dict(state, strict=True)
-    print("loaded", args.weight, info)
+    print("loaded", args.weight, model.load_state_dict(state, strict=True), flush=True)
 
     n_cls = args.num_classes or cfg.data.num_classes
     names = args.names.split(",") if args.names else list(cfg.data.names)[:n_cls]
     exclude = [int(x) for x in args.exclude.split(",") if x != ""]
     lut = None
     if args.map == "waymo_to_rt9":
-        lut = np.full(256, n_cls, dtype=np.int64)  # unmapped -> extra "void" pred
+        lut = np.full(256, n_cls, dtype=np.int64)  # unmapped -> extra "void" prediction
         for k, v in WAYMO_TO_RT9.items():
             lut[k] = v
 
-    base = build_dataset(dict(type="WaymoDataset", split=args.split, data_root=args.data_root,
-                              transform=[], test_mode=False, ignore_index=-1))
+    base = build_dataset(protocol_test_cfg(args.data_root, args.split, args.head, not args.no_tta))
     if args.max_frames:
         base.data_list = base.data_list[: args.max_frames]
-    angles = [0, 0.5, 1, 1.5] if args.tta else [0]
-    head = args.head if args.head is not None else 0
-    ds = TTADataset(base, angles, args.grid_size, head)
-    loader = torch.utils.data.DataLoader(ds, batch_size=1, num_workers=args.workers,
+    loader = torch.utils.data.DataLoader(WithClip(base), batch_size=1, num_workers=args.workers,
                                          collate_fn=lambda b: b[0])
     n_pred = n_cls + (1 if lut is not None else 0)
     conf_all = np.zeros((n_pred, n_pred), dtype=np.int64)
     conf_clip = defaultdict(lambda: np.zeros((n_pred, n_pred), dtype=np.int64))
     t0 = time.time()
+    kw = {"head": args.head} if args.head is not None else {}
     for i, item in enumerate(loader):
-        prob = None
-        for v in item["views"]:
-            inp = {k: (t.cuda(non_blocking=True) if isinstance(t, torch.Tensor) else t) for k, t in v.items()}
-            inp["offset"] = torch.tensor([inp["coord"].shape[0]], device="cuda")
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
-                kw = {"head": args.head} if args.head is not None else {}
-                logits = model(inp, **kw)["seg_logits"].float()
-            p = torch.softmax(logits, -1)[inp["inverse"]]
-            prob = p if prob is None else prob + p
-        pred = prob.argmax(-1).cpu().numpy()
+        fragments = item["fragment_list"]
+        segment = item["segment"]
+        pred = None
+        # fragments are batched (the official tester runs them one by one; the
+        # model treats batch elements independently, so results are the same)
+        for s in range(0, len(fragments), args.frag_batch):
+            inp = collate_fn(fragments[s : s + args.frag_batch])
+            inp = {k: (v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in inp.items()}
+            with torch.no_grad():
+                p = F.softmax(model(inp, **kw)["seg_logits"].float(), -1)
+            if pred is None:
+                pred = torch.zeros((segment.size, p.shape[1]), device="cuda")
+            pred.index_add_(0, inp["index"], p)
+        pred = pred.argmax(1).cpu().numpy()
+        if "origin_segment" in item:
+            pred = pred[item["inverse"]]
+            segment = item["origin_segment"]
         if lut is not None:
             pred = lut[pred]
-        c = confusion(pred, item["segment"], n_pred)
+        c = confusion(pred, segment.astype(np.int64).reshape(-1), n_pred)
         conf_all += c
         conf_clip[item["clip"]] += c
-        if (i + 1) % 200 == 0:
-            print(f"[{i + 1}/{len(ds)}] {time.time() - t0:.0f}s")
+        if (i + 1) % 100 == 0:
+            iou = iou_from_conf(conf_all)[:n_cls]
+            print(f"[{i + 1}/{len(base)}] {time.time() - t0:.0f}s running mIoU {np.nanmean(iou):.4f}", flush=True)
 
     def summarize(conf):
         iou = iou_from_conf(conf)[:n_cls]
@@ -160,12 +178,12 @@ def main():
             keep = [k for k in range(n_cls) if k not in exclude and present[k]]
             res["mIoU_excl"] = float(np.mean(iou[keep]))
         if lut is not None:
-            mapped = sorted(set(WAYMO_TO_RT9.values()))
-            res["mIoU_mapped"] = float(np.nanmean(iou[mapped]))
+            res["mIoU_mapped"] = float(np.nanmean(iou[sorted(set(WAYMO_TO_RT9.values()))]))
         return res
 
-    result = dict(config=args.config, weight=args.weight, split=args.split, tta=args.tta,
-                  map=args.map, exclude=exclude, frames=len(ds), all=summarize(conf_all),
+    result = dict(config=args.config, weight=args.weight, split=args.split, tta=not args.no_tta,
+                  protocol=PROTOCOL_CONFIG + " data.test", map=args.map, exclude=exclude,
+                  frames=len(base), all=summarize(conf_all),
                   per_clip={c: summarize(v) for c, v in sorted(conf_clip.items())})
     a = result["all"]
     print(json.dumps({k: v for k, v in a.items() if k != "iou"}))
