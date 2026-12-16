@@ -30,7 +30,7 @@ rt9 split (fixed in `data/rt9/split.json`, seed 0): train 1,944 frames (36 clips
 
 | Run | Description | mIoU (22 cls) |
 |:-|:-|-:|
-| W0 | Released LitePT-S checkpoint (HF `waymo-semseg-litept-small-v1m1`) | pending |
+| W0 | Released LitePT-S checkpoint (HF `waymo-semseg-litept-small-v1m1`) | 73.21 |
 
 README reference for the released checkpoint: 73.1 val mIoU.
 
@@ -38,11 +38,11 @@ README reference for the released checkpoint: 73.1 val mIoU.
 
 | Run | Car | Truck | Bus | Other Vehicle | Motorcyclist | Bicyclist | Pedestrian | Sign | Traffic Light | Pole | Construction Cone |
 |:-|-:|-:|-:|-:|-:|-:|-:|-:|-:|-:|-:|
-| W0 | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
+| W0 | 94.59 | 63.31 | 86.89 | 45.07 | 24.39 | 79.62 | 91.07 | 75.82 | 40.96 | 79.74 | 74.45 |
 
 | Run | Bicycle | Motorcycle | Building | Vegetation | Tree Trunk | Curb | Road | Lane Marker | Other Ground | Walkable | Sidewalk |
 |:-|-:|-:|-:|-:|-:|-:|-:|-:|-:|-:|-:|
-| W0 | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
+| W0 | 75.47 | 89.51 | 96.07 | 92.02 | 70.45 | 70.48 | 93.46 | 56.57 | 51.47 | 81.36 | 77.95 |
 
 ## rt9-v1 test_clip
 
