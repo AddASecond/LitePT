@@ -333,3 +333,89 @@ class HierSegmentor(MultiHeadSegmentor):
         if "segment" in input_dict.keys():
             ret["loss"] = self.criteria(seg_logits, input_dict["segment"])
         return ret
+
+
+@MODELS.register_module()
+class GatedJointSegmentor(HierSegmentor):
+    """G4: bidirectional probability-space gates around a coarse head shared by both datasets.
+
+    shared  : Linear -> 9 rt9-level classes, trained by BOTH datasets (Waymo GT mapped 22->7 groups).
+    Waymo   : P_w(f) = g_w * P_shared(c(f) | c<7) * softmax_within_group(seg_head)_f + (1-g_w) * softmax(seg_head)_f
+    rt9     : P_r(c) = g_r * P_shared(c) + (1-g_r) * softmax(rt9_head)_c
+    g_w, g_r: per-point scalar gates (sigmoid), mixing calibrated distributions, so neither expert can win
+              by rescaling logits. Aux CE on the shared head from both datasets keeps it trained even if a
+              gate leans to the direct head. Criteria get log-probabilities (CE/Lovasz invariant to that).
+    """
+
+    def __init__(self, backbone_out_channels, backbone=None, criteria=None, domain_prompt=True,
+                 shared_aux_weight=1.0, **kw):
+        kw.pop("mode", None)
+        super().__init__(backbone_out_channels, backbone=backbone, criteria=criteria, mode="gate",
+                         domain_prompt=domain_prompt, **kw)
+        C = backbone_out_channels
+        del self.coarse_head, self.gate
+        self.shared_head = nn.Linear(C, 9)
+        self.rt9_head = nn.Linear(C, 9)
+        self.gate_w = nn.Linear(C, 1)
+        self.gate_r = nn.Linear(C, 1)
+        for g in (self.gate_w, self.gate_r):
+            nn.init.zeros_(g.weight); nn.init.zeros_(g.bias)
+        # Waymo starts on the released (already good) fine head, g_w = sigmoid(-2) = 0.12;
+        # the shared head is trained by the aux loss and the gate opens as it becomes useful
+        nn.init.constant_(self.gate_w.bias, -2.0)
+        self.shared_aux_weight = shared_aux_weight
+        f2c = torch.zeros(22, dtype=torch.long)
+        for c, fs in enumerate(WAYMO_TO_RT9_GROUPS):
+            for f in fs:
+                f2c[f] = c
+        self.register_buffer("f2c", f2c, persistent=False)
+
+    def _waymo_logp(self, feat):
+        fine = self.seg_head(feat).float()
+        shared = self.shared_head(feat).float()[:, :7]
+        logp_c = torch.log_softmax(shared, 1)  # renormalized over the 7 Waymo-mappable groups
+        neg = torch.finfo(fine.dtype).min
+        # log softmax within each group, gathered back to the 22 fine classes
+        within = torch.zeros_like(fine)
+        for c, fs in enumerate(WAYMO_TO_RT9_GROUPS[:7]):
+            z = fine.masked_fill(~self.group_mask[c], neg)
+            within = torch.where(self.group_mask[c], z - torch.logsumexp(z, 1, keepdim=True), within)
+        logp_hier = logp_c[:, self.f2c] + within
+        logp_direct = torch.log_softmax(fine, 1)
+        g = torch.sigmoid(self.gate_w(feat).float())
+        return torch.logaddexp(torch.log(g) + logp_hier, torch.log1p(-g) + logp_direct)
+
+    def _rt9_logp(self, feat):
+        g = torch.sigmoid(self.gate_r(feat).float())
+        a = torch.log(g) + torch.log_softmax(self.shared_head(feat).float(), 1)
+        b = torch.log1p(-g) + torch.log_softmax(self.rt9_head(feat).float(), 1)
+        return torch.logaddexp(a, b)
+
+    def head_logits(self, feat, head):
+        return self._waymo_logp(feat) if head == 0 else self._rt9_logp(feat)
+
+    def forward(self, input_dict, head=None):
+        if not self.training:
+            return super().forward(input_dict, head)
+        head_pt = input_dict["head"].long().view(-1)
+        feat = self.extract_feat(input_dict, head_pt)
+        segment = input_dict["segment"]
+        out, loss = dict(), feat.new_zeros(())
+        shared_logits, shared_tgt = [], []
+        for h in (0, 1):
+            mask = head_pt == h
+            if mask.any() and (segment[mask] != -1).any():
+                f, s = feat[mask], segment[mask]
+                crit = self.criteria if h == 0 else self.criteria_rt9
+                l = crit(self.head_logits(f, h), s)
+                out[f"loss_h{h}"] = l.detach()
+                loss = loss + self.head_loss_weights[h] * l
+                shared_logits.append(self.shared_head(f).float())
+                shared_tgt.append(torch.where(s >= 0, self.f2c[s.clamp(min=0)], s) if h == 0 else s)
+        if shared_logits and self.shared_aux_weight > 0:
+            la = nn.functional.cross_entropy(torch.cat(shared_logits), torch.cat(shared_tgt), ignore_index=-1)
+            out["loss_shared"] = la.detach()
+            loss = loss + self.shared_aux_weight * la
+        loss = loss + 0.0 * sum(p.sum() for p in self.parameters() if p.requires_grad)
+        out["loss"] = loss
+        return out

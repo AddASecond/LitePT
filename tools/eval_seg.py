@@ -45,6 +45,16 @@ from utils.config import Config  # noqa: E402
 PROTOCOL_CONFIG = "configs/waymo/semseg-litept-small-v1m1.py"
 
 # Waymo 22 classes -> rt9-v1; Fence (7) and Noise (8) have no Waymo source
+# 4-class space (decided 2026-12-16): 0 dynamic, 1 static, 2 drivable, 3 noise.
+# Non-drivable ground goes to static. Source: delivery manifest waymo lists.
+FOUR_FROM_WAYMO = np.array([0, 0, 0, 0, 0, 0, 0,  # Car..Pedestrian
+                            1, 1, 1, 1,  # Sign, Traffic Light, Pole, Construction Cone
+                            0, 0,  # Bicycle, Motorcycle
+                            1, 1, 1, 1,  # Building, Vegetation, Tree Trunk, Curb
+                            2, 2,  # Road, Lane Marker
+                            1, 1, 1])  # Other Ground, Walkable, Sidewalk
+FOUR_FROM_RT9 = np.array([2, 1, 0, 1, 1, 1, 1, 1, 3])  # Drivable, undrivable, Movable, Curb, Veg, Bldg, Unmov, Fence, Noise
+
 WAYMO_TO_RT9 = {
     17: 0, 18: 0,  # Road, Lane Marker -> Drivable
     19: 1, 20: 1, 21: 1,  # Other Ground, Walkable, Sidewalk -> undrivable
@@ -61,7 +71,7 @@ def protocol_test_cfg(data_root, split, head, tta):
                                          PROTOCOL_CONFIG))
     test = copy.deepcopy(proto.data.test)
     test.data_root = data_root
-    test.split = split
+    test.split = split.split(",") if "," in split else split
     test.type = "WaymoDataset"
     if not tta:
         test.test_cfg.aug_transform = test.test_cfg.aug_transform[:1]  # 0 deg only
@@ -107,9 +117,16 @@ def main():
     ap.add_argument("--data_root", required=True)
     ap.add_argument("--split", required=True)
     ap.add_argument("--head", type=int, default=None, help="MultiHeadSegmentor head to use")
+    ap.add_argument("--shard", default="", help="i/n: evaluate every n-th frame starting at i (merge confs after)")
+    ap.add_argument("--only", default="", help="comma separated substrings; keep only frames whose path has one")
+    ap.add_argument("--dump_dir", default="", help="save per-point predictions as <clip>_<frame>.npy (uint8)")
     ap.add_argument("--num_classes", type=int, default=None, help="classes of the ground truth")
     ap.add_argument("--names", default=None, help="comma separated class names of the ground truth")
     ap.add_argument("--map", choices=["none", "waymo_to_rt9"], default="none")
+    ap.add_argument("--four", choices=["", "waymo", "rt9"], default="",
+                    help="score in the 4-class space (dynamic, static, drivable, noise); value = label space of the "
+                         "ground truth. Predictions are mapped from the model's own space (22 Waymo or 9 rt9 classes). "
+                         "rt9: removed_dynamic points (-1) count as dynamic ground truth.")
     ap.add_argument("--exclude", default="", help="class ids left out of the secondary mIoU, e.g. 8")
     ap.add_argument("--no_tta", action="store_true")
     ap.add_argument("--max_frames", type=int, default=0)
@@ -128,17 +145,30 @@ def main():
     names = args.names.split(",") if args.names else list(cfg.data.names)[:n_cls]
     exclude = [int(x) for x in args.exclude.split(",") if x != ""]
     lut = None
-    if args.map == "waymo_to_rt9":
+    gt_lut = None
+    if args.four:
+        pred_n = cfg.data.num_classes if cfg.model.type == "DefaultSegmentorV2" else (22 if args.head == 0 else 9)
+        lut = np.full(256, 3 if pred_n == 9 else 1, dtype=np.int64)
+        lut[: (22 if pred_n == 22 else 9)] = FOUR_FROM_WAYMO if pred_n == 22 else FOUR_FROM_RT9
+        gt_lut = FOUR_FROM_WAYMO if args.four == "waymo" else FOUR_FROM_RT9
+        n_cls, names, exclude = 4, ["dynamic", "static", "drivable", "noise"], []
+    elif args.map == "waymo_to_rt9":
         lut = np.full(256, n_cls, dtype=np.int64)  # unmapped -> extra "void" prediction
         for k, v in WAYMO_TO_RT9.items():
             lut[k] = v
 
     base = build_dataset(protocol_test_cfg(args.data_root, args.split, args.head, not args.no_tta))
+    if args.only:
+        keys = args.only.split(",")
+        base.data_list = [d for d in base.data_list if any(k in d for k in keys)]
+    if args.shard:
+        si, sn = map(int, args.shard.split("/"))
+        base.data_list = sorted(base.data_list)[si::sn]
     if args.max_frames:
         base.data_list = base.data_list[: args.max_frames]
     loader = torch.utils.data.DataLoader(WithClip(base), batch_size=1, num_workers=args.workers,
                                          collate_fn=lambda b: b[0])
-    n_pred = n_cls + (1 if lut is not None else 0)
+    n_pred = n_cls + (1 if (lut is not None and not args.four) else 0)
     conf_all = np.zeros((n_pred, n_pred), dtype=np.int64)
     conf_clip = defaultdict(lambda: np.zeros((n_pred, n_pred), dtype=np.int64))
     t0 = time.time()
@@ -163,7 +193,17 @@ def main():
             segment = item["origin_segment"]
         if lut is not None:
             pred = lut[pred]
-        c = confusion(pred, segment.astype(np.int64).reshape(-1), n_pred)
+        if args.dump_dir:
+            os.makedirs(args.dump_dir, exist_ok=True)
+            frame = os.path.basename(base.data_list[i])
+            np.save(os.path.join(args.dump_dir, f"{item['clip']}_{frame}.npy"), pred.astype(np.uint8))
+        gt = segment.astype(np.int64).reshape(-1)
+        if gt_lut is not None:
+            if args.four == "rt9":
+                gt = np.where(gt < 0, 0, gt_lut[np.maximum(gt, 0)])  # removed_dynamic -> dynamic
+            else:
+                gt = np.where(gt < 0, -1, gt_lut[np.maximum(gt, 0)])
+        c = confusion(pred, gt, n_pred)
         conf_all += c
         conf_clip[item["clip"]] += c
         if (i + 1) % 100 == 0:
@@ -173,11 +213,14 @@ def main():
     def summarize(conf):
         iou = iou_from_conf(conf)[:n_cls]
         present = ~np.isnan(iou)
-        res = dict(mIoU=float(np.nanmean(iou)), iou={names[k]: float(iou[k]) for k in range(n_cls)})
+        res = dict(mIoU=float(np.nanmean(iou)), iou={names[k]: float(iou[k]) for k in range(n_cls)},
+                   conf=conf.tolist())  # rows: ground truth, cols: prediction; lets any class merge be scored later
         if exclude:
             keep = [k for k in range(n_cls) if k not in exclude and present[k]]
             res["mIoU_excl"] = float(np.mean(iou[keep]))
-        if lut is not None:
+        if args.four:
+            res["mIoU3_no_noise"] = float(np.nanmean(iou[:3]))
+        elif lut is not None:
             res["mIoU_mapped"] = float(np.nanmean(iou[sorted(set(WAYMO_TO_RT9.values()))]))
         return res
 
@@ -186,12 +229,12 @@ def main():
                   frames=len(base), all=summarize(conf_all),
                   per_clip={c: summarize(v) for c, v in sorted(conf_clip.items())})
     a = result["all"]
-    print(json.dumps({k: v for k, v in a.items() if k != "iou"}))
+    print(json.dumps({k: v for k, v in a.items() if k not in ("iou", "conf")}))
     for k, v in a["iou"].items():
         print(f"  {k:20s} {v:.4f}")
     if len(conf_clip) <= 20:
         for c, r in result["per_clip"].items():
-            print("  clip", c, {k: round(v, 4) for k, v in r.items() if k != "iou"})
+            print("  clip", c, {k: round(v, 4) for k, v in r.items() if k not in ("iou", "conf")})
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         json.dump(result, open(args.out, "w"), indent=1)
