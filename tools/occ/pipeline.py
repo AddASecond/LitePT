@@ -178,6 +178,7 @@ def run(
     s3_mount_root: str = "",
     s3_endpoint: str | None = None,
     s3_profile: str | None = None,
+    s3_region: str | None = None,
 ) -> int:
     raw_clip_collection = raw_clip_collection or STORE.infer_collection(
         raw_frame_collection, "frames", "clips"
@@ -234,6 +235,7 @@ def run(
         s3_mount_root=s3_mount_root,
         s3_endpoint=s3_endpoint,
         s3_profile=s3_profile,
+        s3_region=s3_region,
     )
 
 def main(argv: list[str] | None = None) -> int:
@@ -249,12 +251,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-root", default="exp/robotruck/raw_volume_cache")
     ap.add_argument("--scene-root", default="exp/robotruck/occ_scenes")
     ap.add_argument("--asset-root", default="/data/rawdata-4/occupancy")
-    ap.add_argument("--asset-storage", choices=("file", "gridfs", "s3"), default="file")
+    ap.add_argument("--asset-storage", choices=("file", "gridfs", "s3", "hdf5"), default="file",
+                    help="hdf5: one per-clip container object in S3 (requires --occ-only)")
     ap.add_argument("--s3-bucket", default="")
     ap.add_argument("--s3-prefix", default="occ_assets")
     ap.add_argument("--s3-mount-root", default="", help="Consumer bucket mount, e.g. /mnt/buckets/<bucket>")
     ap.add_argument("--s3-endpoint", default=None)
     ap.add_argument("--s3-profile", default=None)
+    ap.add_argument("--s3-region", default=None,
+                    help="Target bucket region (ap-south-1 Mumbai or ap-northeast-1 Tokyo); one per run")
     ap.add_argument("--occ-only", action="store_true",
                     help="Publish only OCC voxels; cameras reference rawdata, no points/static aggregates")
     ap.add_argument("--raw-status-field", default="",
@@ -297,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         s3_mount_root=args.s3_mount_root,
         s3_endpoint=args.s3_endpoint,
         s3_profile=args.s3_profile,
+        s3_region=args.s3_region,
     )
 
 if __name__ == "__main__":

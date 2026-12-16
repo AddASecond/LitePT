@@ -1,25 +1,117 @@
 """Content-addressed S3 blobs, exposed through the consumer's existing bucket mount."""
 import base64
 import hashlib
+import os
 from pathlib import Path, PurePosixPath
 from concurrent.futures import ThreadPoolExecutor
 
 MULTIPART_THRESHOLD = 64 * 1024**2
 MULTIPART_PART_SIZE = 16 * 1024**2
+# No cross-region S3 traffic in either direction (Tokyo <-> Mumbai is billed
+# egress, rt-data-gen AGENTS.md): this host's region must equal the bucket's.
+MUMBAI_REGION = 'ap-south-1'
+TOKYO_REGION = 'ap-northeast-1'
+TOKYO_BUCKET = 'robotruck-perception-data'
+IMDS = 'http://169.254.169.254/latest'
 
 
-def s3_publisher(bucket, prefix, mount_root, *, profile=None, endpoint_url=None, client=None, checksums=None):
+class CrossRegionError(RuntimeError):
+    pass
+
+
+def host_region(timeout=1.0):
+    """This EC2 host's region from IMDSv2, or None off EC2 (e.g. sakura).
+
+    IMDS is link-local; proxies are bypassed so the answer always describes
+    this machine, never whatever an HTTP(S)_PROXY points at.
+    """
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        token = opener.open(urllib.request.Request(
+            IMDS + '/api/token', method='PUT',
+            headers={'X-aws-ec2-metadata-token-ttl-seconds': '60'}), timeout=timeout).read().decode()
+        return opener.open(urllib.request.Request(
+            IMDS + '/meta-data/placement/region',
+            headers={'X-aws-ec2-metadata-token': token}), timeout=timeout).read().decode().strip() or None
+    except OSError:
+        return None
+
+
+def check_target_region(region, bucket=None, *, host=None):
+    """One explicit target per run, in this host's own region.
+
+    Mumbai hosts only reach Mumbai buckets, Tokyo hosts only Tokyo buckets; a
+    host whose region cannot be established (not EC2, IMDS unreachable) is
+    refused rather than guessed.
+    """
+    if not region:
+        raise ValueError('S3 target region is required (e.g. ap-south-1 or ap-northeast-1)')
+    if bucket == TOKYO_BUCKET and region != TOKYO_REGION:
+        raise CrossRegionError(f'{TOKYO_BUCKET} is a Tokyo ({TOKYO_REGION}) bucket, not {region}')
+    host = host or host_region()
+    if not host:
+        raise CrossRegionError('Cannot establish this host\'s AWS region (IMDS); '
+                               'S3 access is only allowed from a host in the bucket\'s region')
+    if host != region:
+        raise CrossRegionError(f'Host region {host} may not access a {region} bucket '
+                               f'({bucket or "?"}); cross-region S3 reads/writes are forbidden')
+    return region
+
+
+def _bucket_region(response):
+    """Region S3 reports for the addressed bucket, from headers or error body."""
+    http, parsed = response if response else (None, {})
+    headers = getattr(http, 'headers', None) or (parsed or {}).get('ResponseMetadata', {}).get('HTTPHeaders', {})
+    return headers.get('x-amz-bucket-region') or ((parsed or {}).get('Error') or {}).get('Region')
+
+
+def pin_bucket_region(client, bucket, region):
+    """Make ``client`` fail, never redirect, when ``bucket`` lives elsewhere.
+
+    botocore follows S3 region redirects by default, so a claimed region alone
+    cannot keep traffic in-region. The guard runs before the redirector and
+    raises on any response naming another region; HeadBucket then confirms
+    the bucket's actual region before any object request.
+    """
+    def guard(response=None, **_):
+        actual = _bucket_region(response)
+        if actual and actual != region:
+            raise CrossRegionError(f's3://{bucket} is in {actual}, not {region}; redirect refused')
+    client.meta.events.register_first('needs-retry.s3', guard, unique_id='occ-pin-bucket-region')
+    from botocore.exceptions import ClientError
+    try:
+        response = client.head_bucket(Bucket=bucket)
+    except ClientError as error:
+        response = error.response
+    actual = (response.get('ResponseMetadata', {}).get('HTTPHeaders', {}).get('x-amz-bucket-region')
+              or response.get('BucketRegion'))
+    if actual != region:
+        raise CrossRegionError(f's3://{bucket} region is {actual or "unknown"}, not {region}')
+    return client
+
+
+def s3_publisher(bucket, prefix, mount_root, *, profile=None, endpoint_url=None, client=None, checksums=None,
+                 region=None, reference_only_cameras=False):
+    """Content-addressed uploads to exactly one bucket.
+
+    ``reference_only_cameras``: source cameras are never re-uploaded; the
+    published reference points at the existing ``rawdata/camera`` object of
+    the same bucket, and a missing object is an error.
+    """
     if not bucket or not Path(mount_root).is_absolute():
         raise ValueError('S3 bucket and absolute consumer mount root are required')
     prefix = prefix.strip('/')
     if '..' in PurePosixPath(prefix).parts:
         raise ValueError('invalid S3 asset prefix')
     if client is None:
+        check_target_region(region, bucket)
         import boto3
         from botocore.config import Config
-        client = boto3.Session(profile_name=profile).client('s3', endpoint_url=endpoint_url, config=Config(
+        client = boto3.Session(profile_name=profile).client('s3', endpoint_url=endpoint_url, region_name=region, config=Config(
             connect_timeout=10, read_timeout=120, max_pool_connections=32,
             retries={'mode': 'standard', 'max_attempts': 5}))
+        pin_bucket_region(client, bucket, region)
     from botocore.exceptions import ClientError
     uploaded = {}
 
@@ -70,6 +162,9 @@ def s3_publisher(bucket, prefix, mount_root, *, profile=None, endpoint_url=None,
             head = existing(raw_key)
             if head is not None:
                 key = raw_key
+            elif reference_only_cameras:
+                raise FileNotFoundError(f'Source camera absent from s3://{bucket}/{raw_key}; '
+                                        'cameras are referenced, never re-uploaded')
         if key in uploaded:
             return dict(uploaded[key])
         if head is None:

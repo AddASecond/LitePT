@@ -177,7 +177,8 @@ def upload_group(scene: Path, group: dict | None, asset_root: Path, *, publish=N
         return None
     output = {}
     for name, ref in group.items():
-        if reuse_s3 and isinstance(ref, dict) and ref.get('storage') == 's3':
+        if isinstance(ref, dict) and (ref.get('storage') == 'hdf5' or (
+                reuse_s3 and ref.get('storage') == 's3')):
             output[name] = dict(ref)
             continue
         if not isinstance(ref, dict) or "uri" not in ref:
@@ -203,12 +204,13 @@ def _asset_bytes(scene: Path, ref) -> int:
 CENTERS_RULE = "float32(origin + (float32(ijk) + 0.5) * voxel), per axis, from frame grid"
 
 
-def compact_occupancy(scene: Path, frame_dir: str, group: dict, grid: dict) -> dict:
+def compact_occupancy(scene: Path, frame_dir: str, group: dict, grid: dict, *, narrow: bool = True) -> dict:
     """Lossless publish form of a scene occupancy group.
 
-    ijk/counts are narrowed to uint16 when every value fits; centers are not
-    published because CENTERS_RULE reproduces them bit for bit. The scene
-    keeps its original arrays for local consumers.
+    Centers are not published because CENTERS_RULE reproduces them bit for
+    bit. With ``narrow``, ijk/counts are rewritten as uint16 files when every
+    value fits (per-object storage); an HDF5 container narrows internally and
+    keeps the scene dtypes. The scene keeps its original arrays.
     """
     import numpy as np
     out = {k: v for k, v in group.items() if k != "centers"}
@@ -221,7 +223,7 @@ def compact_occupancy(scene: Path, frame_dir: str, group: dict, grid: dict) -> d
     stored = load("centers", np.float32, 3)
     if centers.view(np.uint32).tobytes() != stored.view(np.uint32).tobytes():
         raise ValueError(f"{frame_dir}: stored centers are not reproducible from ijk")
-    for key, array, cols in (("ijk", ijk, 3), ("counts", load("counts", np.int32, 1), 1)):
+    for key, array, cols in ((("ijk", ijk, 3), ("counts", load("counts", np.int32, 1), 1)) if narrow else ()):
         if len(array) and (array.min() < 0 or array.max() > np.iinfo(np.uint16).max):
             continue
         path = scene / frame_dir / f"publish_occ_{key}.u16.bin"
@@ -316,6 +318,47 @@ def raw_cameras(raw: dict) -> list[dict]:
             })
     return output
 
+def require_single_target(occ_frames, occ_clips, target: dict) -> None:
+    """An OCC table lives in one bucket: refuse to mix object stores."""
+    for collection in (occ_clips, occ_frames):
+        other = collection.find_one({"storage.bucket": {"$exists": True, "$ne": target["bucket"]}},
+                                    {"storage.bucket": 1, "storage.region": 1})
+        if other is not None:
+            raise ValueError(f"{collection.name} already references bucket "
+                             f"{other['storage']['bucket']}; one table, one bucket")
+
+
+def publish_container(scene: Path, clip_id: str, prepared: list, publish, model: dict, semantics: dict) -> dict:
+    """Pack every frame's occupancy into one HDF5 object and point refs at it."""
+    import numpy as np
+    import occ_h5
+
+    def load(ref):
+        array = np.fromfile(scene / ref["uri"], np.dtype(ref["dtype"]).newbyteorder("<"))
+        return array.reshape(ref["shape"])
+
+    def frames():
+        for _, raw, meta, _, _ in prepared:
+            occupancy = meta["assets"]["occupancy"]
+            yield raw["timestamp"], {name: load(occupancy[name]) for name in occ_h5.FIELDS}
+
+    path = scene / "publish" / "occ.h5"
+    path.parent.mkdir(exist_ok=True)
+    started = time.monotonic()
+    built = occ_h5.write_clip(path, clip_id, frames(), description={"model": model, "semantics": semantics})
+    container = publish(path)
+    if container["sha256"] != built["sha256"] or container["length"] != built["length"]:
+        raise ValueError("uploaded HDF5 container differs from the verified local file")
+    container = {k: container[k] for k in ("storage", "bucket", "key", "uri", "sha256", "length")}
+    print(f"HDF5 container {container['length'] / 1e9:.2f} GB, {built['frames']} frames, "
+          f"{time.monotonic() - started:.1f}s -> s3://{container['bucket']}/{container['key']}", flush=True)
+    for (_, _, meta, _, _), refs in zip(prepared, built["refs"]):
+        occupancy = meta["assets"]["occupancy"]
+        for name, ref in refs.items():
+            occupancy[name] = {**ref, "byte_order": "little", "uri": container["uri"], "container": container}
+    return container
+
+
 def run(
     *,
     scene: str | Path,
@@ -342,11 +385,18 @@ def run(
     prepublished=None,
     occ_only: bool = False,
     raw_status_field: str = "",
+    s3_region: str | None = None,
 ) -> int:
-    if asset_storage not in ("file", "gridfs", "s3"):
-        raise ValueError("asset_storage must be file, gridfs or s3")
-    if asset_storage == 's3' and (not s3_bucket or not s3_mount_root or not Path(s3_mount_root).is_absolute()):
+    if asset_storage not in ("file", "gridfs", "s3", "hdf5"):
+        raise ValueError("asset_storage must be file, gridfs, s3 or hdf5")
+    remote = asset_storage in ("s3", "hdf5")
+    if remote and (not s3_bucket or not s3_mount_root or not Path(s3_mount_root).is_absolute()):
         raise ValueError('S3 bucket and absolute consumer mount root are required')
+    if asset_storage == "hdf5" and not occ_only:
+        raise ValueError("hdf5 storage publishes only occupancy; pass occ_only")
+    # The single object store every reference of this run points into.
+    target = ({"kind": asset_storage, "bucket": s3_bucket, "region": s3_region,
+               "prefix": s3_prefix.strip("/"), "mount_root": str(s3_mount_root)} if remote else None)
     if split_tag not in ("", "train", "val"):
         raise ValueError("split_tag must be train or val")
     scene = Path(scene).resolve()
@@ -402,7 +452,8 @@ def run(
             # aggregates are intermediates; the single-frame cloud is the source lidar.
             meta = {**meta, "assets": {
                 "occupancy": compact_occupancy(scene, entry.get("dir") or f"frames/{ts}",
-                                               meta["assets"]["occupancy"], meta["grid"]),
+                                               meta["assets"]["occupancy"], meta["grid"],
+                                               narrow=asset_storage != "hdf5"),
                 "cameras": meta["assets"].get("cameras") or []}}
         validate_camera_assets(meta, cameras)
         published_ego_pose(meta, raw)
@@ -429,7 +480,7 @@ def run(
             "groups": sorted({k for _, _, m, _, _ in prepared for k, v in (m.get("assets") or {}).items() if v}),
             "occupancy_bytes": sum(_asset_bytes(scene, ref) for _, _, m, _, _ in prepared
                                    for ref in ((m.get("assets") or {}).get("occupancy") or {}).values()),
-            "raw_status_field": raw_status_field or None},
+            "raw_status_field": raw_status_field or None, "target": target},
     }, default=str, indent=2), flush=True)
     if not write:
         return 0
@@ -458,10 +509,16 @@ def run(
                     raise ValueError(f"Scene camera differs from source: {camera['name']}")
             require_uploaded(meta['assets'])
         require_uploaded(static_ref)
-    elif asset_storage == 's3':
-        from s3_assets import s3_publisher
+    elif remote:
+        from s3_assets import s3_publisher, check_target_region
+        check_target_region(s3_region, s3_bucket)
+        require_single_target(occ_frames, occ_clips, target)
         publish = s3_publisher(s3_bucket, s3_prefix, s3_mount_root,
-                               profile=s3_profile, endpoint_url=s3_endpoint)
+                               profile=s3_profile, endpoint_url=s3_endpoint, region=s3_region,
+                               reference_only_cameras=occ_only)
+        if asset_storage == "hdf5":
+            target["container"] = publish_container(scene, clip_id, prepared, publish, model,
+                                                    index.get("semantics", {"mode": "litept"}))
         # Finish remote publication before exposing any frame metadata. Parallel
         # requests keep per-object latency from dominating a full clip upload.
         from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -475,6 +532,8 @@ def run(
                 camera_sources[(scene / camera['image']['uri']).resolve()] = md5
         def paths_in(value):
             if isinstance(value, dict):
+                if value.get('storage') == 'hdf5':
+                    return
                 if isinstance(value.get('uri'), str):
                     yield (scene / value['uri']).resolve()
                 else:
@@ -513,46 +572,11 @@ def run(
             {**identity, "schema_version": "litept_occ_frame/v2"}, {"_id": 1}
         ):
             continue
-        source = {
-            "db": database, "frame_collection": raw_frame_collection,
-            "clip_collection": raw_clip_name, "raw_id": str(raw.get("_id")),
-            "frame_md5": md5, "clip_id": clip_id,
-        }
-        current = meta.get("assets") or {}
-        calibrated_cameras = []
-        for camera in validate_camera_assets(meta, cameras):
-            calibrated_cameras.append({**camera, "image": upload_group(
-                scene, {"image": camera["image"]}, asset_root, publish=publish)["image"]})
-        assets = {
-            "occupancy": upload_group(scene, current.get("occupancy"), asset_root, publish=publish),
-            "points": upload_group(scene, current.get("points"), asset_root, publish=publish),
-            "frame_sensor_points": upload_group(scene, current.get("frame_sensor_points"), asset_root, publish=publish),
-            "cameras": calibrated_cameras,
-        }
-        doc = {
-            "schema_version": "litept_occ_frame/v2", "md5": md5,
-            "timestamp": raw.get("timestamp", entry.get("timestamp")), "clip_id": clip_id,
-            "bag_name": raw.get("bag_name"),
-            "tag": [split_tag] if split_tag else sorted(set((raw.get("tag") or []) + ["litept", "occ", "nosem" if nosem else "semseg"])),
-            "source": source,
-            "raw_assets": {"lidar_merge": {"md5": md5, "uri": str(lidar_path)}, "cameras": cameras},
-            "model": model, "semantics": index.get("semantics", {"mode": "litept"}),
-            "coordinate": meta.get("coordinate"), "grid": meta.get("grid"), "stats": meta.get("stats"),
-            "assets": assets, "ego_pose": published_ego_pose(meta, raw),
-            "geometry": meta.get('geometry', {}),
-            "camera_projection_version": "image-variants-v1" if all(
-                'distortion' in camera for camera in calibrated_cameras) else None,
-            "pose_reference": meta['pose_reference'],
-            "ego_pose_timestamp_ns": meta['ego_pose_timestamp_ns'],
-            "provenance": {
-                "intermediate_scene": str(scene),
-                "scene_schema_version": index.get("schema_version"),
-                "geometry_quality": index.get("geometry_quality", index.get("pose_quality")),
-                "source_ego_pose": ((raw.get('dependency') or {}).get('ego_pose')),
-                "source_lidar_merge_raw": ((raw.get('dependency') or {}).get('sensors') or {}).get('lidar_merge_raw'),
-            },
-            "updated_at": now,
-        }
+        context = dict(scene=scene, index=index, database=database, raw_frame_collection=raw_frame_collection,
+                       raw_clip_name=raw_clip_name, clip_id=clip_id, model=model, nosem=nosem,
+                       split_tag=split_tag, now=now)
+        doc = frame_document(context, entry, raw, meta, lidar_path, cameras,
+                             publish_assets(scene, meta, cameras, asset_root, publish))
         occ_frames.update_one(
             identity, {"$set": doc, "$setOnInsert": {"created_at": now}}, upsert=True,
         )
@@ -560,27 +584,11 @@ def run(
             print(f"uploaded {number}/{len(prepared)}", flush=True)
 
     static = upload_group(scene, static_ref, asset_root, publish=publish)
-    timestamps = [raw.get("timestamp") for _, raw, _, _, _ in prepared]
-    clip_doc = {
-        "schema_version": "litept_occ_clip/v2", "clip_id": clip_id,
-        "clip_name": raw_clip.get("clip_name"), "bag_name": raw_clip.get("bag_name"),
-        "bag_path": raw_clip.get("bag_path"),
-        "tag": [split_tag] if split_tag else sorted(set((raw_clip.get("tag") or []) + ["litept", "occ"])),
-        "source": {
-            "db": database, "clip_collection": raw_clip_name,
-            "frame_collection": raw_frame_collection,
-            "raw_id": str(raw_clip.get("_id")), "clip_id": clip_id,
-        },
-        "frame_collection": occ_frame_name, "frame_count": len(prepared),
-        "start_timestamp": min(timestamps), "end_timestamp": max(timestamps),
-        "model": model, "semantics": index.get("semantics", {"mode": "litept"}),
-        "static_agg": static, "taxonomy": index.get("taxonomy"), "defaults": index.get("defaults"),
-        "aggregation": index.get("aggregation"),
-        "geometry_quality": index.get("geometry_quality", index.get("pose_quality")),
-        "geometry": index.get('geometry', {}),
-        "status": {"state": "complete", "processed_frames": len(prepared), "failed_frames": 0},
-        "updated_at": now,
-    }
+    clip_doc = clip_document(dict(scene=scene, index=index, database=database,
+                                  raw_frame_collection=raw_frame_collection, raw_clip_name=raw_clip_name,
+                                  clip_id=clip_id, model=model, nosem=nosem, split_tag=split_tag, now=now,
+                                  occ_frame_name=occ_frame_name, target=target),
+                             raw_clip, [raw for _, raw, _, _, _ in prepared], static)
     occ_clips.update_one(
         {"source.clip_collection": raw_clip_name, "source.clip_id": clip_id, "model.version": model_version},
         {"$set": clip_doc, "$setOnInsert": {"created_at": now}}, upsert=True,
@@ -590,6 +598,84 @@ def run(
         raw_clips.update_one({"_id": raw_clip["_id"]}, {"$set": {raw_status_field: "occ_labeled"}})
     print("content-addressed OCC store complete", flush=True)
     return 0
+
+
+def publish_assets(scene: Path, meta: dict, cameras: list, asset_root: Path, publish=None) -> dict:
+    """Published frame asset groups (file/gridfs/S3/HDF5 references)."""
+    current = meta.get("assets") or {}
+    calibrated_cameras = []
+    for camera in validate_camera_assets(meta, cameras):
+        calibrated_cameras.append({**camera, "image": upload_group(
+            scene, {"image": camera["image"]}, asset_root, publish=publish)["image"]})
+    return {
+        "occupancy": upload_group(scene, current.get("occupancy"), asset_root, publish=publish),
+        "points": upload_group(scene, current.get("points"), asset_root, publish=publish),
+        "frame_sensor_points": upload_group(scene, current.get("frame_sensor_points"), asset_root, publish=publish),
+        "cameras": calibrated_cameras,
+    }
+
+
+def frame_document(context: dict, entry: dict, raw: dict, meta: dict, lidar_path, cameras: list,
+                   assets: dict) -> dict:
+    """The ``litept_occ_frame/v2`` document of one scene frame (no database access)."""
+    scene, index, nosem, split_tag = (context[k] for k in ("scene", "index", "nosem", "split_tag"))
+    md5 = raw_lidar_md5(raw) or raw["md5"]
+    calibrated_cameras = assets.get("cameras") or []
+    return {
+        "schema_version": "litept_occ_frame/v2", "md5": md5,
+        "timestamp": raw.get("timestamp", entry.get("timestamp")), "clip_id": context["clip_id"],
+        "bag_name": raw.get("bag_name"),
+        "tag": [split_tag] if split_tag else sorted(set((raw.get("tag") or []) + ["litept", "occ", "nosem" if nosem else "semseg"])),
+        "source": {
+            "db": context["database"], "frame_collection": context["raw_frame_collection"],
+            "clip_collection": context["raw_clip_name"], "raw_id": str(raw.get("_id")),
+            "frame_md5": md5, "clip_id": context["clip_id"],
+        },
+        "raw_assets": {"lidar_merge": {"md5": md5, "uri": str(lidar_path)}, "cameras": cameras},
+        "model": context["model"], "semantics": index.get("semantics", {"mode": "litept"}),
+        "coordinate": meta.get("coordinate"), "grid": meta.get("grid"), "stats": meta.get("stats"),
+        "assets": assets, "ego_pose": published_ego_pose(meta, raw),
+        "geometry": meta.get('geometry', {}),
+        "camera_projection_version": "image-variants-v1" if all(
+            'distortion' in camera for camera in calibrated_cameras) else None,
+        "pose_reference": meta['pose_reference'],
+        "ego_pose_timestamp_ns": meta['ego_pose_timestamp_ns'],
+        "provenance": {
+            "intermediate_scene": str(scene),
+            "scene_schema_version": index.get("schema_version"),
+            "geometry_quality": index.get("geometry_quality", index.get("pose_quality")),
+            "source_ego_pose": ((raw.get('dependency') or {}).get('ego_pose')),
+            "source_lidar_merge_raw": ((raw.get('dependency') or {}).get('sensors') or {}).get('lidar_merge_raw'),
+        },
+        "updated_at": context["now"],
+    }
+
+
+def clip_document(context: dict, raw_clip: dict, raw_frames: list, static) -> dict:
+    """The ``litept_occ_clip/v2`` document (no database access)."""
+    index, split_tag, clip_id = context["index"], context["split_tag"], context["clip_id"]
+    timestamps = [raw.get("timestamp") for raw in raw_frames]
+    return {
+        "schema_version": "litept_occ_clip/v2", "clip_id": clip_id,
+        "clip_name": raw_clip.get("clip_name"), "bag_name": raw_clip.get("bag_name"),
+        "bag_path": raw_clip.get("bag_path"),
+        "tag": [split_tag] if split_tag else sorted(set((raw_clip.get("tag") or []) + ["litept", "occ"])),
+        "source": {
+            "db": context["database"], "clip_collection": context["raw_clip_name"],
+            "frame_collection": context["raw_frame_collection"],
+            "raw_id": str(raw_clip.get("_id")), "clip_id": clip_id,
+        },
+        "frame_collection": context.get("occ_frame_name"), "frame_count": len(raw_frames),
+        "start_timestamp": min(timestamps), "end_timestamp": max(timestamps),
+        "model": context["model"], "semantics": index.get("semantics", {"mode": "litept"}),
+        "static_agg": static, "taxonomy": index.get("taxonomy"), "defaults": index.get("defaults"),
+        "aggregation": index.get("aggregation"),
+        "geometry_quality": index.get("geometry_quality", index.get("pose_quality")),
+        "geometry": index.get('geometry', {}),
+        "status": {"state": "complete", "processed_frames": len(raw_frames), "failed_frames": 0},
+        "storage": context.get("target"),
+        "updated_at": context["now"],
+    }
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
