@@ -35,7 +35,7 @@ Local raw data: `/data/zexi/tmp/waymo/v1_4_3/individual_files/{training,validati
 Paths:
 - Labels: `/opt/nvme/qu.chen/01develop/20261214-pass/<batch>/<bag>/<clip_id>/{annotated.pcd, annotations.json}`
 - Source package (manifest sha256 matches for 40/40 clips, point counts match): `/data/rawdata-4/occ_delivery_300_20261117/clips/<clip_id>/`
-- Full 10 Hz frames and LIO poses (about 299 frames per clip): `/data/rawdata-4/annotation_delivery_938_1hz_v3_20260929/clips/<clip_id>/{frames.jsonl, lio_pose.tum}`
+- 10 Hz frame list and LIO poses (299 frames per clip): `/data/rawdata-4/annotation_delivery_938_1hz_v3_20260929/clips/<clip_id>/{frames.jsonl, lio_pose.tum}`. Its `aggregate_lio_map.pcd` holds only a 1 Hz sample (30 scans), so the 10 Hz single scans themselves are **not** on local disk (checked 2026-12-16).
 
 ### Split (fixed, written to a file and committed)
 
@@ -69,6 +69,21 @@ Each clip has about 299 raw 10 Hz frames, but only 60 (2 Hz) are labeled. The la
 - Mitigation: train with a lower loss weight on propagated labels (for example 0.5), or use them only for pretraining or warm-up. Measure propagation accuracy first: propagate into the labeled 2 Hz frames from their neighbors and compare with the human labels.
 - **No leakage**: use propagated frames only in train. Never propagate into test-clip clips. Drop 10 Hz frames within ±0.5 s of any val-frame frame.
 - Accept only if it improves test-clip mIoU over the same setting without propagation (multiple seeds).
+- **Data access**: the 10 Hz deskewed scans (`source_sensor = lidar_merge_deskew_mos`, sensors lidar1/lidar2/lidar14) must be fetched from the Tokyo S3 bucket. Look up the object keys in MongoDB by `bag_name` (in each clip's `manifest.json`, e.g. `vehicle-V002-20260709_160508`) and `timestamp_ns` / `source_md5` (in `frames.jsonl`). Read-only lookup.
+- Expected effect is limited: the new frames are 0.1 s from labeled ones, so they add viewpoint density, not new scenes, while the measured bottleneck is cross-clip generalization (section 8).
+- **Status: deferred (decided 2026-12-16).**
+
+### 3.2 Self-training on the 260 unlabeled clips of the same delivery (deferred)
+
+`/data/rawdata-4/occ_delivery_300_20261117/clips/` holds 300 clips in the same format (2 Hz scans, aggregate map, LIO poses, dynamic boxes); only 40 are human-labeled (rt9-v1). The other 260 come from the same sensors and operating area and add the scene diversity rt9-v1 lacks. Everything is on local disk.
+
+- Teacher: the best joint model (Waymo head + rt9 head). Pseudo-label the 2 Hz frames (about 260 × 60 = 15.6k frames) with the official test protocol plus TTA.
+- Keep a point only if its rt9 softmax confidence passes a per-class threshold (chosen so that pseudo-label precision on the 4 ablation val clips is ≥ 90%); others get -1. Moving objects (points in the dynamic boxes) get -1.
+- Student: same joint setup, pseudo-labeled frames as a third source with loss weight 0.5; 1–2 rounds.
+- **No leakage**: confirm none of the 260 clips is a test clip or shares a bag with one, and drop any that do.
+- Accept only if test-clip mIoU improves over the same setting without pseudo-labels.
+- Check first whether human labels for these clips are planned; if yes, wait for them instead.
+- **Status: deferred (decided 2026-12-16).**
 
 ## 4. Baselines and the pass criterion
 
@@ -107,3 +122,22 @@ Every run records config, seed, per-class IoU and per-clip results.
 - Thresholds: Waymo +0.5, ours +1.0?
 - Definition of Movable: assumed to be static but movable objects (for example parked vehicles), since moving ones are removed by `removed_dynamic`.
 - GPUs: 0, 1 and 5 are free on the shared machine.
+
+## 8. Progress log
+
+### 2026-12-16: joint architecture (short proxy runs)
+
+Proxy setting (about 25 min on one B200): init from the HF ckpt; Waymo 100 of 798 train segments + rt9 32 train clips, 5 epochs; rt9 selection on 4 held-out **train clips** (`data/rt9/split_ablation.json`), 9-class mIoU; Waymo on 1/10 of val (640 frames, no TTA). Code: `HierSegmentor` in `models/default.py`, configs in `configs/rt9/proxy/`.
+
+| Run | Structure | rt9 9-cls mIoU by epoch | Waymo val/10 mIoU (W0 72.42) |
+|:-|:-|:-|-:|
+| G0 | two independent linear heads (= J1) | 63.1 / 65.1 / 66.0 / 66.1 / 66.2 | 72.17 |
+| G1 | one 24-class fine head, rt9 by summing fine probabilities | 64.6 / 65.4 / 65.8 / 66.6 / 66.3 | 72.16 |
+| G2 | soft gate: g·log Σ p_fine + (1−g)·coarse head | 64.9 / 65.7 / 66.5 / 66.2 / 66.5 | 72.12 |
+| G2+G3 | G2 + per-dataset input affine and stem prompt | 64.7 / 65.7 / 66.6 / 66.2 / 66.5 | **72.39** |
+
+- The hierarchy speeds up early training (+1.5 at epoch 1) but ends within 0.3 points, which is about run-to-run noise. G3 keeps Waymo closest to W0. Decision: keep G2+G3 as the joint structure.
+- Per-class IoU is nearly identical across structures: undrivable about 35, Noise about 31, Unmovable about 49, Curb about 54. The gap to the target is in these classes and in cross-clip generalization (in-clip val_frame about 82 vs held-out clips about 66), not in the head.
+- Held-out train clips track test_clip (H1: 67.86) far better than val_frame does, so ablations select on them.
+- Target raised by the user: rt9 test_clip 9-class mIoU ≥ 73.21.
+- Next (running): E1 rt9 class-weighted CE, E2 strong rt9 augmentation, E3 rt9 share 37% → 53%, E4 all three; all on G2+G3.

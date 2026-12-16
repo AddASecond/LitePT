@@ -149,17 +149,19 @@ class MultiHeadSegmentor(nn.Module):
             head_id = input_dict["head"].long().view(-1)
             segment = input_dict["segment"]
             loss = feat.new_zeros(())
+            out = dict()
             for h, seg_head in enumerate(self.seg_heads):
                 mask = head_id == h
                 if mask.any() and (segment[mask] != -1).any():
                     logits = seg_head(feat[mask])
-                    loss = loss + self.head_loss_weights[h] * self.criteria(
-                        logits, segment[mask]
-                    )
+                    l = self.criteria(logits, segment[mask])
+                    out[f"loss_h{h}"] = l.detach()
+                    loss = loss + self.head_loss_weights[h] * l
                 else:
                     # keep every head in the graph for DDP
                     loss = loss + 0.0 * sum(p.sum() for p in seg_head.parameters())
-            return dict(loss=loss)
+            out["loss"] = loss
+            return out
         if head is None:
             head = self.eval_head
         if head is None:
@@ -169,3 +171,165 @@ class MultiHeadSegmentor(nn.Module):
         if "segment" in input_dict.keys():
             return_dict["loss"] = self.criteria(seg_logits, input_dict["segment"])
         return return_dict
+
+
+# Waymo (22) -> rt9 (9) hierarchy; rt9 classes 7 (Fence) and 8 (Noise) have no Waymo parent.
+WAYMO_TO_RT9_GROUPS = [
+    [17, 18],  # Drivable <- Road, Lane Marker
+    [19, 20, 21],  # undrivable <- Other Ground, Walkable, Sidewalk
+    [0, 1, 2, 3, 4, 5, 6, 11, 12],  # Movable
+    [16],  # Curb
+    [14, 15],  # Vegetation <- Vegetation, Tree Trunk
+    [13],  # Building
+    [7, 8, 9, 10],  # Unmovable <- Sign, Traffic Light, Pole, Construction Cone
+    [],  # Fence
+    [],  # Noise
+]
+
+
+@MODELS.register_module()
+class HierSegmentor(MultiHeadSegmentor):
+    """Joint Waymo (head 0, 22 cls) + rt9 (head 1, 9 cls) with the class hierarchy.
+
+    mode="unified" (G1): one fine head = Waymo 22 (``seg_head``) + 2 extra (Fence, Noise).
+        Waymo points: criteria on the 22 logits. rt9 points: coarse log-prob =
+        logsumexp of the member fine logits - logsumexp of all 24 (partial labels).
+    mode="gate" (G2): fine head (``seg_head``, 22) + coarse head (``coarse_head``, 9) +
+        per-point per-class gate g = sigmoid(gate(feat)). rt9 logit
+        z_c = g_c * log(sum_{f in c} softmax22_f) + (1 - g_c) * coarse_c; g = 0 for Fence/Noise.
+    domain_prompt (G3): per-dataset affine on input features and a per-dataset additive
+        embedding after the stem (PPT-like dataset conditioning, cheap version).
+    Criteria are fed log-probabilities where needed: CE(log_softmax) and Lovasz(softmax)
+    are invariant to already-normalized log-probs.
+    """
+
+    def __init__(self, backbone_out_channels, backbone=None, criteria=None, mode="gate",
+                 domain_prompt=False, head_loss_weights=(1.0, 1.0), eval_head=1,
+                 num_domains=2, stem_channels=36, in_channels=4, num_classes=None,
+                 rt9_ce_weight=None):
+        nn.Module.__init__(self)
+        self.num_classes = [22, 9]
+        self.mode = mode
+        self.backbone = build_model(backbone)
+        self.criteria = build_criteria(criteria)
+        self.criteria_rt9 = self.criteria
+        if rt9_ce_weight is not None:
+            import copy
+            crit = copy.deepcopy(list(criteria))
+            for c in crit:
+                if c["type"] == "CrossEntropyLoss":
+                    c["weight"] = list(rt9_ce_weight)
+            self.criteria_rt9 = build_criteria(crit)
+        self.head_loss_weights = list(head_loss_weights)
+        self.eval_head = eval_head
+        C = backbone_out_channels
+        self.seg_head = nn.Linear(C, 22)  # name matches the released ckpt
+        if mode == "unified":
+            self.extra_head = nn.Linear(C, 2)
+        elif mode == "gate":
+            self.coarse_head = nn.Linear(C, 9)
+            self.gate = nn.Linear(C, 9)
+            nn.init.zeros_(self.gate.weight)
+            nn.init.zeros_(self.gate.bias)
+        else:
+            raise ValueError(mode)
+        M = torch.zeros(9, 22, dtype=torch.bool)
+        for c, fs in enumerate(WAYMO_TO_RT9_GROUPS):
+            M[c, fs] = True
+        self.register_buffer("group_mask", M, persistent=False)
+        self.domain_prompt = domain_prompt
+        if domain_prompt:
+            self.in_scale = nn.Parameter(torch.zeros(num_domains, in_channels))
+            self.in_shift = nn.Parameter(torch.zeros(num_domains, in_channels))
+            self.stem_prompt = nn.Parameter(torch.zeros(num_domains, stem_channels))
+
+    def extract_feat(self, input_dict, head_id=None):
+        if not self.domain_prompt:
+            return super().extract_feat(input_dict)
+        bb = self.backbone
+        d = head_id
+        f = input_dict["feat"]
+        # torch.where instead of param[d]: index backward with 2 unique ids over ~1M
+        # points serializes on atomics and is ~3x slower overall
+        is1 = (d == 1).unsqueeze(1)
+        pick = lambda P: torch.where(is1, P[1], P[0]).to(f.dtype)
+        input_dict["feat"] = f * (1 + pick(self.in_scale)) + pick(self.in_shift)
+        point = Point(input_dict)
+        if bb.enc_attn[0]:
+            point.serialization(order=bb.order, shuffle_orders=bb.shuffle_orders)
+        point.sparsify()
+        point = bb.embedding(point)
+        point.feat = point.feat + torch.where(is1, self.stem_prompt[1], self.stem_prompt[0]).to(point.feat.dtype)
+        point.sparse_conv_feat = point.sparse_conv_feat.replace_feature(point.feat)
+        point = bb.enc(point)
+        if not bb.enc_mode:
+            point = bb.dec(point)
+        while "pooling_parent" in point.keys():
+            parent = point.pop("pooling_parent")
+            inverse = point.pop("pooling_inverse")
+            parent.feat = torch.cat([parent.feat, point.feat[inverse]], dim=-1)
+            point = parent
+        return point.feat
+
+    def _logp_coarse_from_fine(self, fine_logits, extra=None):
+        # log sum_{f in c} p_f, with p over 22 (gate) or 24 (unified) classes
+        allz = fine_logits if extra is None else torch.cat([fine_logits, extra], 1)
+        lse_all = torch.logsumexp(allz, dim=1, keepdim=True)
+        neg = torch.finfo(fine_logits.dtype).min
+        out = []
+        for c in range(9):
+            if c < 7:
+                z = fine_logits.masked_fill(~self.group_mask[c], neg)
+                out.append(torch.logsumexp(z, dim=1, keepdim=True))
+            elif extra is not None:
+                out.append(extra[:, c - 7 : c - 6])
+            else:
+                out.append(None)
+        return out, lse_all
+
+    def rt9_logits(self, feat):
+        fine = self.seg_head(feat).float()
+        if self.mode == "unified":
+            extra = self.extra_head(feat).float()
+            parts, lse = self._logp_coarse_from_fine(fine, extra)
+            return torch.cat(parts, 1) - lse
+        parts, lse = self._logp_coarse_from_fine(fine)
+        coarse = self.coarse_head(feat).float()
+        g = torch.sigmoid(self.gate(feat).float())
+        g = torch.cat([g[:, :7], torch.zeros_like(g[:, 7:])], 1)
+        logp = torch.cat([p - lse for p in parts[:7]] + [coarse[:, 7:]], 1)
+        return g * logp + (1 - g) * coarse
+
+    def head_logits(self, feat, head):
+        return self.seg_head(feat) if head == 0 else self.rt9_logits(feat)
+
+    def forward(self, input_dict, head=None):
+        head_pt = input_dict["head"].long().view(-1) if "head" in input_dict else None
+        if self.training:
+            feat = self.extract_feat(input_dict, head_pt)
+            segment = input_dict["segment"]
+            out = dict()
+            loss = feat.new_zeros(())
+            for h in (0, 1):
+                mask = head_pt == h
+                if mask.any() and (segment[mask] != -1).any():
+                    crit = self.criteria if h == 0 else self.criteria_rt9
+                    l = crit(self.head_logits(feat[mask], h), segment[mask])
+                    out[f"loss_h{h}"] = l.detach()
+                    loss = loss + self.head_loss_weights[h] * l
+            loss = loss + 0.0 * sum(p.sum() for p in self.parameters() if p.requires_grad)
+            out["loss"] = loss
+            return out
+        if head is None:
+            head = self.eval_head
+        if head is None:
+            head = int(head_pt[0]) if head_pt is not None else 0
+        if head_pt is None:
+            head_pt = torch.full((input_dict["feat"].shape[0],), head, dtype=torch.long,
+                                 device=input_dict["feat"].device)
+        feat = self.extract_feat(input_dict, head_pt)
+        seg_logits = self.head_logits(feat, head)
+        ret = dict(seg_logits=seg_logits)
+        if "segment" in input_dict.keys():
+            ret["loss"] = self.criteria(seg_logits, input_dict["segment"])
+        return ret
