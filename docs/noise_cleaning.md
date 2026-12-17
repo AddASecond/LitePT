@@ -112,3 +112,11 @@ ground truth did not change, so their scores do not change either.
 - **Training labels.** J1 learned "road can be noise" from the uncleaned training labels. K5
   (`configs/rt9/four/K5-clean.py`) retrains on the cleaned labels.
 - **Final reference.** For the test set, human-checked GT is the final reference.
+
+The per-clip list in `docs/noise_clean_per_clip.csv` has, for each clip:
+
+- the delivery package, acceptance batch (vendor export task), bag, full clip_id and annotation_id, all from `annotations.json`;
+- the frames with heavy changes (`frame_idx` in `annotated.pcd` / `frames.jsonl`);
+- the change counts.
+
+Use it to find the clips on the vendor platform.
