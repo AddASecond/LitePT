@@ -23,89 +23,92 @@ Noise may float above (or below) the ground, but it must not replace the ground 
 
 ## Cleaning rule (`tools/clean_noise_ground.py`)
 
+**Scope.** The only change ever made is Noise → Drivable, on part of the Noise points. Every
+other labeling error is left alone for manual correction. A point-by-point comparison of the
+original and cleaned data confirms that Noise → Drivable is the only difference.
+
 The rule runs per frame, on points within 60 m of the ego, binned into 1 m BEV cells.
 
 1. **Find each cell's surface.** The surface z is the 5th percentile of z in the cell. Surface
    points are the points within 0.15 m of it.
 2. **Decide which cells are ground.** A cell is a ground cell if:
-   - its surface is within 0.4 m of the median surface of the cells within 8 m (a local ground
-     level, so slopes and far terrain don't matter), and
+   - its surface is within 0.4 m of the median surface of the cells within 8 m, and
    - it has at least 5 surface points.
-3. **Find replaced cells.** A ground cell is *replaced* if at least 80% of its surface points are
-   Noise.
-4. **Relabel.** Only the Noise points on the surface of replaced cells change. Each one gets, in
-   order of preference:
-   1. the label of the nearest Drivable or undrivable surface point within 5 m in the same frame;
-   2. otherwise, the label of the nearest Drivable or undrivable point from another frame of the
-      same clip, within 1 m in world coordinates (`pose.npy`). This is the same patch of road
-      where another frame labeled it as ground;
-   3. otherwise, -2, which means ignored in training and evaluation.
+3. **Find candidates.** A ground cell where at least 80% of the surface points are Noise is
+   *replaced*. Its surface Noise points are candidates.
+4. **Relabel.** A candidate becomes Drivable only if one of these holds:
+   - the nearest ground label (Drivable / undrivable) of any other frame of the same clip, within
+     1 m in world coordinates (`pose.npy`), is Drivable;
+   - there is no such label, and the nearest ground point of the same frame within 1.5 m is
+     Drivable.
+5. **Leave the rest.** Every other candidate stays Noise, including candidates whose nearest
+   ground label is undrivable and candidates with no ground label nearby.
 
-Noise above or below the surface, Noise in cells that still contain ground labels, and every
-other class are left unchanged.
+Floating Noise, Noise in cells that still contain ground labels, and every other class are left
+unchanged.
 
 **Output.** The cleaned data is in `data/rt9_clean` (`/opt/nvme/qu.chen/data/rt9_clean`). Only
 `segment.npy` is rewritten; every other file is a symlink to the original. The original
 `data/rt9` is not modified.
 
-**Label values.** 0..8 are the rt9 classes, -1 is removed_dynamic (dynamic ground truth), and -2
-is cleaned but undecidable (ignored). `RemapSegment` and `tools/eval_seg.py` handle -2.
-
 **Log.** `exp/results/noise_clean_log.csv` has one row per frame.
 
 ## What changed
 
-| Scope | Frames changed | Noise points before | Relabeled | % of noise | → Drivable | → undrivable | → ignore | Matched from other frames | Noise share before → after |
-|:-|-:|-:|-:|-:|-:|-:|-:|-:|-:|
-| Train (36 clips, incl. val_frame) | 2121 / 2160 | 22.96M | 3.41M | 14.9% | 2.96M | 0.36M | 0.09M | 0.66M | 6.31% → 5.37% |
-| Test (4 clips) | 236 / 240 | 2.86M | 0.90M | 31.4% | 0.72M | 0.17M | 0.01M | 0.45M | 7.12% → 4.89% |
-| All | 2357 / 2400 | 25.83M | 4.31M | 16.7% | 3.68M | 0.53M | 0.10M | 1.11M | 6.39% → 5.32% |
+| Scope | Frames changed | Noise points before | Noise → Drivable | % of noise | Candidates kept as Noise | Noise share before → after |
+|:-|-:|-:|-:|-:|-:|-:|
+| Train (36 clips, incl. val_frame) | 2095 / 2160 | 22.96M | 3.05M | 13.3% | 0.36M | 6.31% → 5.47% |
+| Test (4 clips) | 235 / 240 | 2.86M | 0.85M | 29.7% | 0.05M | 7.12% → 5.00% |
+| All | 2330 / 2400 | 25.83M | 3.90M | 15.1% | 0.41M | 6.39% → 5.43% |
+
+All 40 clips have changes. The per-clip list is on the summary page and can be rebuilt from the log.
 
 Clips with the most changes:
 
-| Clip | Split | Relabeled | % of the clip's noise |
+| Clip | Split | Noise → Drivable | % of the clip's noise |
 |:-|:-|-:|-:|
-| ae22f40f | test | 685k | 61.0% |
-| 58f1b83d | train | 271k | 37.1% |
-| 79e77f74 | val_frame | 263k | 19.7% |
-| 234abe40 | train | 240k | 26.5% |
-| ca01d178 | train | 212k | 13.0% |
+| ae22f40f | test | 661k | 59.0% |
+| 58f1b83d | train | 261k | 35.6% |
+| 79e77f74 | train | 238k | 17.8% |
+| 234abe40 | train | 216k | 23.9% |
+| ca01d178 | train | 172k | 10.6% |
+
+**Figures.** There is one figure per clip in `exp/vis4/clean_clips/<clip>.png`, using the frame of
+that clip with the most changes. Each figure shows the frame before and after cleaning:
+
+- top view;
+- side view (a 3 m strip);
+- front view, which is a 3 m road cross-section;
+- the changed points.
 
 ## Check after cleaning
-
-The same scan was run on `data/rt9_clean`:
 
 | | Ground cells replaced by noise | Frames > 10% | Frames > 30% |
 |:-|-:|-:|-:|
 | Original GT | 6.71% | 576 | 78 |
-| Cleaned GT | 0.13% | 0 | 0 |
+| Cleaned GT | 0.54% | 9 | 0 |
 
-The before/after figure is `exp/vis4/clean_before_after.png`. It shows ae22f40f 0150, 41470822 0135
-and 234abe40 0260, in BEV and in side view. In all three, the road comes back as Drivable or
-static, while the floating noise is kept: the spray cloud above the lane in 41470822, and the
-points next to the ego.
+The remaining 0.54% are candidates that lack clear Drivable evidence. They were left as Noise on
+purpose, for manual correction.
 
 ## Effect on test metrics
 
-Same predictions (official protocol, 4-class), scored on rt9 test_clip:
+Same predictions (official protocol, 4-class), scored on rt9 test_clip. dynamic and static
+ground truth did not change, so their scores do not change either.
 
 | GT | Model | dynamic | static | drivable | noise | mIoU4 | mIoU3 |
 |:-|:-|-:|-:|-:|-:|-:|-:|
 | original | W0 | 43.15 | 91.61 | 85.65 | 0.00 | 55.10 | 73.47 |
 | original | J1 | 94.77 | 94.83 | 86.71 | 29.53 | 76.46 | 92.10 |
-| cleaned | W0 | 43.16 | 91.22 | 91.67 | 0.00 | 56.51 | 75.35 |
-| cleaned | J1 | 94.78 | 94.41 | 92.18 | 36.26 | 79.41 | 93.79 |
+| cleaned | W0 | 43.15 | 91.61 | 93.02 | 0.00 | 56.94 | 75.93 |
+| cleaned | J1 | 94.77 | 94.83 | 93.56 | 35.83 | 79.75 | 94.39 |
 
 ## Limits
 
-- **Partly covered cells.** Cells where the ground is only partly labeled Noise (under 80%) are
-  left as they are, because ground is still present there. Some road noise on the surface
-  remains there.
-- **Beyond 60 m.** Nothing beyond 60 m is changed.
-- **No ground reference.** When neither the frame nor the clip has a ground label nearby, points
-  become -2 (ignored), not a guess. That is 0.10M points in total.
-- **Training labels.** J1 learned "road can be noise" from the uncleaned training labels: a large part of
-  its wrong test-set noise predictions sit on the ground surface. K5 (`configs/rt9/four/K5-clean.py`)
-  retrains on the cleaned labels.
-- **Proper fix.** The listed clips should still be fixed by the annotation team. For the test
-  set, a human-checked GT is the final reference.
+- **Left for manual correction.** These are not changed:
+  - cells whose ground is only partly labeled Noise (under 80%);
+  - anything beyond 60 m;
+  - candidates without clear Drivable evidence (0.41M points).
+- **Training labels.** J1 learned "road can be noise" from the uncleaned training labels. K5
+  (`configs/rt9/four/K5-clean.py`) retrains on the cleaned labels.
+- **Final reference.** For the test set, human-checked GT is the final reference.

@@ -9,12 +9,15 @@ ground itself. Per frame, points within --range m of the ego are binned into 1 m
   --min_surf surface points (vehicle roofs, walls and canopies are left out);
 - replaced cell = ground cell whose surface points are >= --thresh Noise.
 
-Only the Noise points on the surface of replaced cells are changed:
-- to the class of the nearest Drivable / undrivable surface point within --radius m (same frame);
-- else to the class of the nearest Drivable / undrivable surface point of another frame of the
-  same clip within --world_radius m in world coordinates (pose.npy), i.e. the same patch of
-  road where another frame labeled it as ground;
-- else to -2 (ignored in training and evaluation).
+Only Noise -> Drivable is ever applied, and only to Noise points on the surface of replaced cells
+where the evidence for Drivable is clear:
+- the nearest ground point (Drivable / undrivable) of the same clip, any frame, within
+  --world_radius m in world coordinates (pose.npy) is Drivable: the same patch of road, labeled
+  as road where another frame got it right;
+- or, with no such point, the nearest ground surface point of the same frame within --radius m
+  (small, so a lane point never takes the label of a shoulder across the lane edge) is Drivable.
+Everything else stays as it is (left for manual correction), including Noise whose nearest
+ground label is undrivable or that has no ground label nearby.
 Noise above or below the surface, and every other label, is left as it is.
 
 The cleaned dataset is written to --out_root with the same layout; every file except
@@ -85,26 +88,27 @@ def clean_frame(path, src_root, out_root, rng, tol, min_surf, thresh, radius, nb
     n_drv = n_und = n_ign = n_world = 0
     if fix.any():
         ref = on_surface & ((ss == DRIVABLE) | (ss == UNDRIVABLE))
-        tgt = np.full(fix.sum(), IGNORE, dtype=np.int64)
-        if ref.any():
-            tree = cKDTree(cc[ref, :2])
-            dist, nn = tree.query(cc[fix, :2], k=1, distance_upper_bound=radius)
-            ok = np.isfinite(dist)
-            tgt[ok] = ss[ref][nn[ok]]
-        left = tgt == IGNORE
-        if left.any() and world_ref is not None:
+        tgt = np.full(fix.sum(), IGNORE, dtype=np.int64)  # IGNORE = undecided here
+        if world_ref is not None:
             pose = np.load(os.path.join(path, "pose.npy"))
-            w = cc[fix][left] @ pose[:3, :3].T + pose[:3, 3]
+            w = cc[fix] @ pose[:3, :3].T + pose[:3, 3]
             dist, nn = world_ref[0].query(w, k=1, distance_upper_bound=world_radius)
             ok = np.isfinite(dist)
-            sub = tgt[left]
-            sub[ok] = world_ref[1][nn[ok]]
-            tgt[left] = sub
+            tgt[ok] = world_ref[1][nn[ok]]
             n_world = int(ok.sum())
+        left = tgt == IGNORE
+        if left.any() and ref.any():
+            tree = cKDTree(cc[ref, :2])
+            dist, nn = tree.query(cc[fix][left, :2], k=1, distance_upper_bound=radius)
+            ok = np.isfinite(dist)
+            sub = tgt[left]
+            sub[ok] = ss[ref][nn[ok]]
+            tgt[left] = sub
+        tgt = np.where(tgt == DRIVABLE, DRIVABLE, NOISE)  # only Noise -> Drivable; the rest stays Noise
         new[idx[fix]] = tgt
         n_drv = int((tgt == DRIVABLE).sum())
-        n_und = int((tgt == UNDRIVABLE).sum())
-        n_ign = int((tgt == IGNORE).sum())
+        n_und = 0
+        n_ign = int((tgt == NOISE).sum())  # candidates left as Noise (manual correction)
     rel = os.path.relpath(path, src_root)
     dst = os.path.join(out_root, rel)
     os.makedirs(dst, exist_ok=True)
@@ -118,7 +122,7 @@ def clean_frame(path, src_root, out_root, rng, tol, min_surf, thresh, radius, nb
     return dict(
         split=rel.split(os.sep)[0], clip=rel.split(os.sep)[1], frame=rel.split(os.sep)[2],
         points=int(len(s)), noise_before=int((s == NOISE).sum()), noise_after=int((new == NOISE).sum()),
-        to_drivable=n_drv, to_undrivable=n_und, to_ignore=n_ign, from_other_frames=n_world,
+        to_drivable=n_drv, kept_noise_candidates=n_ign, from_other_frames=n_world,
         ground_cells=int(ground_cell.sum()), replaced_cells=int(replaced.sum()),
     )
 
@@ -146,7 +150,7 @@ def main():
     ap.add_argument("--tol", type=float, default=0.15)
     ap.add_argument("--min_surf", type=int, default=5)
     ap.add_argument("--thresh", type=float, default=0.8)
-    ap.add_argument("--radius", type=float, default=5.0)
+    ap.add_argument("--radius", type=float, default=1.5)
     ap.add_argument("--nbr", type=float, default=8.0, help="radius (m) of the local ground level")
     ap.add_argument("--ground_tol", type=float, default=0.4)
     ap.add_argument("--world_radius", type=float, default=1.0)
@@ -178,7 +182,7 @@ def main():
         w.writeheader()
         w.writerows(rows)
     tot = {k: sum(r[k] for r in rows) for k in ("points", "noise_before", "noise_after", "to_drivable",
-                                                  "to_undrivable", "to_ignore", "from_other_frames")}
+                                                  "kept_noise_candidates", "from_other_frames")}
     print(f"{len(rows)} frames -> {args.out_root}")
     print(tot)
 
