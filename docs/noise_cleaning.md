@@ -1,5 +1,13 @@
 # rt9 noise label cleaning report
 
+> **Retracted (2026-12-17).** This cleaning judged each frame on its own, and that is wrong. The
+> annotation was done on the whole clip, merged in lio_map coordinates. In those coordinates, most
+> relabeled points sit tens of centimetres above or below the road of the other frames at the same
+> place. In ae22f40f the median is 36 cm above, and only 4% are within ±10 cm. Their frames carry a
+> pose offset, so their ground is a floating layer in the merged clip, and "Noise" is correct under
+> the annotation rule. See `exp/vis4/ae22_clip_section.png`. `data/rt9_clean` and K5 are not
+> used.
+
 ## Problem
 
 The rt9 ground truth often labels the road surface itself as Noise. The noise there does not float
