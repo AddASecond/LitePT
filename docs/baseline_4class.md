@@ -61,3 +61,31 @@ Share of rt9 ground-truth points per class:
 - Targets for a joint model, measured against W0 in this space:
   - Waymo mIoU3 must stay ≥ 97.1.
   - rt9 test_clip mIoU4 must rise above 55.1.
+
+## rt9 with ghost ground ignored (2026-12-17)
+
+rt9 is annotated on the whole clip merged in lio_map coordinates. Frames with a pose offset have
+their ground floating above or below the real road there, and that layer is correctly labeled
+Noise; a single-frame model cannot see the offset. `tools/make_rt9_ign.py` builds `data/rt9_ign`:
+those "ghost ground" Noise points (3.70M of 25.9M Noise points; 0.84M in test_clip) get label -2 and
+are ignored in training and evaluation. Every other label is the original one; `data/rt9` is
+untouched. The main rt9 metric is now the one on rt9_ign; the original-label score is kept as a
+reference.
+
+rt9 test_clip (240 frames, official protocol: 0.025 m voxels, 4-rotation TTA), same predictions
+scored two ways:
+
+| Model | rt9 labels | dynamic | static | drivable | noise | mIoU4 | mIoU3 |
+|:-|:-|-:|-:|-:|-:|-:|-:|
+| W0 (baseline) | original | 43.15 | 91.61 | 85.65 | 0.00 | 55.10 | 73.47 |
+| W0 (baseline) | ghost ground ignored | 43.15 | 91.64 | 92.50 | 0.00 | 56.82 | 75.76 |
+| J1 | original | 94.77 | 94.83 | 86.71 | 29.53 | 76.46 | 92.10 |
+| J1 | ghost ground ignored | 94.77 | 94.85 | 93.55 | 36.45 | 79.91 | 94.39 |
+| K1 (current best) | original | 95.52 | 94.92 | 86.55 | 29.37 | 76.59 | 92.33 |
+| K1 (current best) | ghost ground ignored | 95.53 | 94.94 | 93.36 | 36.23 | **80.01** | **94.61** |
+
+Waymo val (5976 frames, official protocol): W0 22-class mIoU 73.21, 4-class mIoU3 97.11; J1
+22-class 72.25. K1 full-val evaluation is running; on the 640-frame val_q (no TTA) K1 reaches 76.16
+vs W0 75.50 (22 classes) and 97.37 vs 97.35 (mIoU3).
+
+K6 = K1 trained and selected on rt9_ign (configs/rt9/four/K6-ign.py), started 11:40.

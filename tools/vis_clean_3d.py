@@ -1,6 +1,6 @@
 """Data for the 3D noise-cleaning viewer: per clip, the frame with the most changes.
 
-Each frame is packed as bytes [xyz int16 cm (n*6) | label before (n) | label after (n) |
+Each frame is packed as bytes [xyz int16 cm (n*6) | label original (n) | label for training, ghost ground = 255 (n) |
 height above the fitted ground (n, uint8 = clip(round(h / 2 cm) + 128))] and stored losslessly
 in the RGB channels of a PNG. Points are thinned with 5 cm voxels (changed points are all kept)
 and limited to 50 m.
@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ground_height import ground_height  # noqa: E402
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-OUT = "exp/vis3d/clean"
+OUT = "exp/vis3d/clean_site/data"
 CLIPS = sys.argv[1].split(",")
 L = list(csv.DictReader(open("exp/results/noise_clean_log.csv")))
 META = {r["clip"]: r for r in csv.DictReader(open("docs/noise_clean_per_clip.csv"))}
@@ -30,7 +30,7 @@ for clip8 in CLIPS:
     p0 = f"data/rt9/{r['split']}/{r['clip']}/{r['frame']}"
     c = np.load(p0 + "/coord.npy").astype(np.float64)
     a = np.load(p0 + "/segment.npy").reshape(-1)
-    b = np.load(p0.replace("data/rt9/", "data/rt9_clean/") + "/segment.npy").reshape(-1)
+    b = np.load(p0.replace("data/rt9/", "data/rt9_ign/") + "/segment.npy").reshape(-1)
     k = np.linalg.norm(c[:, :2], axis=1) < 60
     h = np.full(len(c), np.nan)
     h[k] = ground_height(c[k])
