@@ -34,14 +34,20 @@ The rule runs per frame, on points within 60 m of the ego, binned into 1 m BEV c
 2. **Decide which cells are ground.** A cell is a ground cell if:
    - its surface is within 0.4 m of the median surface of the cells within 8 m, and
    - it has at least 5 surface points.
-3. **Find candidates.** A ground cell where at least 80% of the surface points are Noise is
-   *replaced*. Its surface Noise points are candidates.
-4. **Relabel.** A candidate becomes Drivable only if one of these holds:
+3. **Fit the ground.** The ground is fitted piecewise (`tools/ground_height.py`). For each cell,
+   a plane is fitted through the surfaces of the cells within 3 m that lie close to the local
+   level. Each point gets its height above this fitted ground. This follows the annotation rule:
+   points floating above or below the fitted ground, especially more than 20 cm above it, are
+   noise.
+4. **Find candidates.** A ground cell where at least 80% of the surface points are Noise is
+   *replaced*. Its surface Noise points within ±10 cm of the fitted ground are candidates.
+   Noise more than 10 cm above or below the fitted ground is never changed.
+5. **Relabel.** A candidate becomes Drivable only if one of these holds:
    - the nearest ground label (Drivable / undrivable) of any other frame of the same clip, within
      1 m in world coordinates (`pose.npy`), is Drivable;
    - there is no such label, and the nearest ground point of the same frame within 1.5 m is
      Drivable.
-5. **Leave the rest.** Every other candidate stays Noise, including candidates whose nearest
+6. **Leave the rest.** Every other candidate stays Noise, including candidates whose nearest
    ground label is undrivable and candidates with no ground label nearby.
 
 Floating Noise, Noise in cells that still contain ground labels, and every other class are left
@@ -57,9 +63,9 @@ unchanged.
 
 | Scope | Frames changed | Noise points before | Noise → Drivable | % of noise | Candidates kept as Noise | Noise share before → after |
 |:-|-:|-:|-:|-:|-:|-:|
-| Train (36 clips, incl. val_frame) | 2095 / 2160 | 22.96M | 3.05M | 13.3% | 0.36M | 6.31% → 5.47% |
-| Test (4 clips) | 235 / 240 | 2.86M | 0.85M | 29.7% | 0.05M | 7.12% → 5.00% |
-| All | 2330 / 2400 | 25.83M | 3.90M | 15.1% | 0.41M | 6.39% → 5.43% |
+| Train (36 clips, incl. val_frame) | 2066 / 2160 | 22.96M | 2.86M | 12.5% | 0.24M | 6.31% → 5.52% |
+| Test (4 clips) | 234 / 240 | 2.86M | 0.84M | 29.4% | 0.03M | 7.12% → 5.02% |
+| All | 2300 / 2400 | 25.83M | 3.70M | 14.3% | 0.27M | 6.39% → 5.47% |
 
 All 40 clips have changes. The per-clip list is on the summary page and can be rebuilt from the log.
 
@@ -87,10 +93,14 @@ The title gives the delivery package, the acceptance batch and the frame_idx.
 | | Ground cells replaced by noise | Frames > 10% | Frames > 30% |
 |:-|-:|-:|-:|
 | Original GT | 6.71% | 576 | 78 |
-| Cleaned GT | 0.54% | 9 | 0 |
+| Cleaned GT | 0.72% | 10 | 0 |
 
-The remaining 0.54% are candidates that lack clear Drivable evidence. They were left as Noise on
-purpose, for manual correction.
+The remaining 0.72% are points that were left as Noise on purpose, for manual correction: they
+either lack clear Drivable evidence or sit more than 10 cm from the fitted ground.
+
+All 3.70M relabeled points lie within ±10 cm of the fitted ground, and 91% within ±5 cm. Original
+Drivable points have the same height profile (89.5% within ±5 cm). `tools/vis_clean_3d.py`
+writes the data for the 3D viewer.
 
 ## Effect on test metrics
 
@@ -101,15 +111,16 @@ ground truth did not change, so their scores do not change either.
 |:-|:-|-:|-:|-:|-:|-:|-:|
 | original | W0 | 43.15 | 91.61 | 85.65 | 0.00 | 55.10 | 73.47 |
 | original | J1 | 94.77 | 94.83 | 86.71 | 29.53 | 76.46 | 92.10 |
-| cleaned | W0 | 43.15 | 91.61 | 93.02 | 0.00 | 56.94 | 75.93 |
-| cleaned | J1 | 94.77 | 94.83 | 93.56 | 35.83 | 79.75 | 94.39 |
+| cleaned | W0 | 43.15 | 91.61 | 92.98 | 0.00 | 56.94 | 75.91 |
+| cleaned | J1 | 94.77 | 94.83 | 93.54 | 35.83 | 79.74 | 94.38 |
 
 ## Limits
 
 - **Left for manual correction.** These are not changed:
   - cells whose ground is only partly labeled Noise (under 80%);
   - anything beyond 60 m;
-  - candidates without clear Drivable evidence (0.41M points).
+  - points more than 10 cm from the fitted ground;
+  - candidates without clear Drivable evidence (0.27M points).
 - **Training labels.** J1 learned "road can be noise" from the uncleaned training labels. K5
   (`configs/rt9/four/K5-clean.py`) retrains on the cleaned labels.
 - **Final reference.** For the test set, human-checked GT is the final reference.

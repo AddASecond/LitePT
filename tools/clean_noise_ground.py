@@ -36,6 +36,8 @@ from multiprocessing import Pool
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ground_height import ground_height
+
 NOISE, DRIVABLE, UNDRIVABLE = 8, 0, 1
 IGNORE = -2
 
@@ -60,7 +62,7 @@ def ground_ref(clip_dir, step=2, voxel=0.5):
 
 
 def clean_frame(path, src_root, out_root, rng, tol, min_surf, thresh, radius, nbr=8.0, ground_tol=0.4,
-                world_radius=1.0, world_ref=None):
+                world_radius=1.0, world_ref=None, max_h=0.10):
     c = np.load(os.path.join(path, "coord.npy"))
     seg = np.load(os.path.join(path, "segment.npy"))
     s = seg.reshape(-1).astype(np.int64)
@@ -83,7 +85,10 @@ def clean_frame(path, src_root, out_root, rng, tol, min_surf, thresh, radius, nb
     n_surf_noise = np.bincount(cid, weights=on_surface & noise, minlength=len(uk))
     ground_cell = (np.abs(surf - local) < ground_tol) & (n_surf >= min_surf)
     replaced = ground_cell & (n_surf_noise >= thresh * n_surf)
-    fix = replaced[cid] & on_surface & noise  # noise that is the ground surface
+    # noise that is the ground surface: within --max_h of the piecewise-fitted ground (the
+    # annotation rule: points floating above / below the fitted ground are noise)
+    h = ground_height(cc)
+    fix = replaced[cid] & on_surface & noise & (np.abs(h) <= max_h)
     new = s.copy()
     n_drv = n_und = n_ign = n_world = 0
     if fix.any():
@@ -138,7 +143,7 @@ def clean_clip(job):
     else:
         ref = refs[0] if refs else None
     return [clean_frame(f, src_root, args.out_root, args.range, args.tol, args.min_surf, args.thresh,
-                        args.radius, args.nbr, args.ground_tol, args.world_radius, ref) for f in frames]
+                        args.radius, args.nbr, args.ground_tol, args.world_radius, ref, args.max_h) for f in frames]
 
 
 def main():
@@ -154,6 +159,7 @@ def main():
     ap.add_argument("--nbr", type=float, default=8.0, help="radius (m) of the local ground level")
     ap.add_argument("--ground_tol", type=float, default=0.4)
     ap.add_argument("--world_radius", type=float, default=1.0)
+    ap.add_argument("--max_h", type=float, default=0.10, help="max |height| above the fitted ground")
     ap.add_argument("--log", default="exp/results/noise_clean_log.csv")
     args = ap.parse_args()
     src_root = os.path.realpath(args.src_root)
