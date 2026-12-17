@@ -73,13 +73,14 @@ Clips with the most changes:
 | 234abe40 | train | 216k | 23.9% |
 | ca01d178 | train | 172k | 10.6% |
 
-**Figures.** There is one figure per clip in `exp/vis4/clean_clips/<clip>.png`, using the frame of
-that clip with the most changes. Each figure shows the frame before and after cleaning:
+**Figures.** There is one figure per clip in `exp/vis4/clean_clips/<clip>.png`, using the frame
+of that clip with the most changes. Each figure has four top views:
 
-- top view;
-- side view (a 3 m strip);
-- front view, which is a 3 m road cross-section;
-- the changed points.
+- left: Noise only; right: Drivable only;
+- top row: before cleaning; bottom row: after cleaning;
+- in the bottom-right view, magenta marks the relabeled points.
+
+The title gives the delivery package, the acceptance batch and the frame_idx.
 
 ## Check after cleaning
 
