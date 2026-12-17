@@ -147,9 +147,17 @@ def main():
     lut = None
     gt_lut = None
     if args.four:
-        pred_n = cfg.data.num_classes if cfg.model.type == "DefaultSegmentorV2" else (22 if args.head == 0 else 9)
+        if cfg.model.type == "DefaultSegmentorV2":
+            pred_n = cfg.data.num_classes
+        elif cfg.model.get("num_classes") is not None:
+            pred_n = list(cfg.model.num_classes)[args.head or 0]
+        else:
+            pred_n = 22 if args.head == 0 else 9
         lut = np.full(256, 3 if pred_n == 9 else 1, dtype=np.int64)
-        lut[: (22 if pred_n == 22 else 9)] = FOUR_FROM_WAYMO if pred_n == 22 else FOUR_FROM_RT9
+        if pred_n == 4:
+            lut[:4] = np.arange(4)  # head already predicts in the 4-class space
+        else:
+            lut[: (22 if pred_n == 22 else 9)] = FOUR_FROM_WAYMO if pred_n == 22 else FOUR_FROM_RT9
         gt_lut = FOUR_FROM_WAYMO if args.four == "waymo" else FOUR_FROM_RT9
         n_cls, names, exclude = 4, ["dynamic", "static", "drivable", "noise"], []
     elif args.map == "waymo_to_rt9":
@@ -198,11 +206,13 @@ def main():
             frame = os.path.basename(base.data_list[i])
             np.save(os.path.join(args.dump_dir, f"{item['clip']}_{frame}.npy"), pred.astype(np.uint8))
         gt = segment.astype(np.int64).reshape(-1)
+        cleaned_ignore = gt == -2  # rt9_clean: ground-noise that could not be reassigned
         if gt_lut is not None:
             if args.four == "rt9":
                 gt = np.where(gt < 0, 0, gt_lut[np.maximum(gt, 0)])  # removed_dynamic -> dynamic
             else:
                 gt = np.where(gt < 0, -1, gt_lut[np.maximum(gt, 0)])
+        gt = np.where(cleaned_ignore | (gt < -1), -1, gt)
         c = confusion(pred, gt, n_pred)
         conf_all += c
         conf_clip[item["clip"]] += c

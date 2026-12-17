@@ -112,6 +112,31 @@ class AddHeadId(object):
 
 
 @TRANSFORMS.register_module()
+class RemapSegment(object):
+    """Map labels through a lookup table; negative labels become ``neg_value``.
+
+    Used to train rt9 in the 4-class space (dynamic, static, drivable, noise),
+    where removed_dynamic points (-1) are dynamic ground truth.
+    """
+
+    def __init__(self, lut, neg_value=-1, keys=("segment",), ignore_values=(-2,)):
+        self.lut = np.asarray(lut, dtype=np.int64)
+        self.neg_value = neg_value
+        self.keys = keys
+        self.ignore_values = list(ignore_values)  # rt9_clean: -2 = cleaned but undecidable
+
+    def __call__(self, data_dict):
+        for k in self.keys:
+            if k in data_dict:
+                s = np.asarray(data_dict[k]).astype(np.int64)
+                out = np.where(s < 0, self.neg_value, self.lut[np.clip(s, 0, len(self.lut) - 1)])
+                if self.ignore_values:
+                    out = np.where(np.isin(s, self.ignore_values), -1, out)
+                data_dict[k] = out
+        return data_dict
+
+
+@TRANSFORMS.register_module()
 class ToTensor(object):
     def __call__(self, data):
         if isinstance(data, torch.Tensor):

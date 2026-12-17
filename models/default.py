@@ -118,9 +118,16 @@ class MultiHeadSegmentor(nn.Module):
         criteria=None,
         head_loss_weights=None,
         eval_head=None,
+        head_criteria=None,
     ):
         super().__init__()
         self.num_classes = list(num_classes)
+        # optional per-head criteria (e.g. class weights for one dataset only)
+        self.head_criteria = (
+            [build_criteria(c) if c is not None else None for c in head_criteria]
+            if head_criteria is not None
+            else None
+        )
         self.seg_heads = nn.ModuleList(
             [nn.Linear(backbone_out_channels, n) for n in self.num_classes]
         )
@@ -154,7 +161,10 @@ class MultiHeadSegmentor(nn.Module):
                 mask = head_id == h
                 if mask.any() and (segment[mask] != -1).any():
                     logits = seg_head(feat[mask])
-                    l = self.criteria(logits, segment[mask])
+                    crit = self.criteria
+                    if self.head_criteria is not None and self.head_criteria[h] is not None:
+                        crit = self.head_criteria[h]
+                    l = crit(logits, segment[mask])
                     out[f"loss_h{h}"] = l.detach()
                     loss = loss + self.head_loss_weights[h] * l
                 else:
@@ -206,9 +216,14 @@ class HierSegmentor(MultiHeadSegmentor):
     def __init__(self, backbone_out_channels, backbone=None, criteria=None, mode="gate",
                  domain_prompt=False, head_loss_weights=(1.0, 1.0), eval_head=1,
                  num_domains=2, stem_channels=36, in_channels=4, num_classes=None,
-                 rt9_ce_weight=None):
+                 rt9_ce_weight=None, groups=None, head_criteria=None):
         nn.Module.__init__(self)
-        self.num_classes = [22, 9]
+        # groups[c] = Waymo ids that make up rt9 class c; rt9-only classes (empty) come last
+        groups = [list(g) for g in (groups if groups is not None else WAYMO_TO_RT9_GROUPS)]
+        self.K = len(groups)
+        self.NG = sum(1 for g in groups if g)
+        assert all(groups[:self.NG]) and not any(groups[self.NG:]), "empty groups must be last"
+        self.num_classes = [22, self.K]
         self.mode = mode
         self.backbone = build_model(backbone)
         self.criteria = build_criteria(criteria)
@@ -225,16 +240,16 @@ class HierSegmentor(MultiHeadSegmentor):
         C = backbone_out_channels
         self.seg_head = nn.Linear(C, 22)  # name matches the released ckpt
         if mode == "unified":
-            self.extra_head = nn.Linear(C, 2)
+            self.extra_head = nn.Linear(C, self.K - self.NG)
         elif mode == "gate":
-            self.coarse_head = nn.Linear(C, 9)
-            self.gate = nn.Linear(C, 9)
+            self.coarse_head = nn.Linear(C, self.K)
+            self.gate = nn.Linear(C, self.K)
             nn.init.zeros_(self.gate.weight)
             nn.init.zeros_(self.gate.bias)
         else:
             raise ValueError(mode)
-        M = torch.zeros(9, 22, dtype=torch.bool)
-        for c, fs in enumerate(WAYMO_TO_RT9_GROUPS):
+        M = torch.zeros(self.K, 22, dtype=torch.bool)
+        for c, fs in enumerate(groups):
             M[c, fs] = True
         self.register_buffer("group_mask", M, persistent=False)
         self.domain_prompt = domain_prompt
@@ -277,12 +292,12 @@ class HierSegmentor(MultiHeadSegmentor):
         lse_all = torch.logsumexp(allz, dim=1, keepdim=True)
         neg = torch.finfo(fine_logits.dtype).min
         out = []
-        for c in range(9):
-            if c < 7:
+        for c in range(self.K):
+            if c < self.NG:
                 z = fine_logits.masked_fill(~self.group_mask[c], neg)
                 out.append(torch.logsumexp(z, dim=1, keepdim=True))
             elif extra is not None:
-                out.append(extra[:, c - 7 : c - 6])
+                out.append(extra[:, c - self.NG : c - self.NG + 1])
             else:
                 out.append(None)
         return out, lse_all
@@ -296,8 +311,8 @@ class HierSegmentor(MultiHeadSegmentor):
         parts, lse = self._logp_coarse_from_fine(fine)
         coarse = self.coarse_head(feat).float()
         g = torch.sigmoid(self.gate(feat).float())
-        g = torch.cat([g[:, :7], torch.zeros_like(g[:, 7:])], 1)
-        logp = torch.cat([p - lse for p in parts[:7]] + [coarse[:, 7:]], 1)
+        g = torch.cat([g[:, :self.NG], torch.zeros_like(g[:, self.NG:])], 1)
+        logp = torch.cat([p - lse for p in parts[:self.NG]] + [coarse[:, self.NG:]], 1)
         return g * logp + (1 - g) * coarse
 
     def head_logits(self, feat, head):
